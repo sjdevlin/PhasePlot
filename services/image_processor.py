@@ -41,6 +41,10 @@ class ImageProcessor:
         self.api_key = self.app_config.get("roboflow_api_key")
         self.inference_host = str(self.app_config.get("roboflow_inference_host", "http://localhost:9001")).rstrip("/")
         self.confidence_threshold = float(self.app_config.get("image_processing_confidence_threshold", 0.8))
+        # Acquisition exports in this project use the full uint16 range.
+        self.input_bit_depth = int(self.app_config.get("image_processing_input_bit_depth", 16))
+        if not 1 <= self.input_bit_depth <= 16:
+            raise ValueError("image_processing_input_bit_depth must be between 1 and 16")
         self.high_confidence_threshold = float(
             self.app_config.get("image_processing_high_confidence_threshold", 0.9)
         )
@@ -337,10 +341,44 @@ class ImageProcessor:
 
         return [], None
 
-    def _infer_image(self, image_path: str):
-        """Send *one* image to Roboflow and return predictions list (filtered by confidence)."""
-        with open(image_path, "rb") as image_file:
-            image_base64 = base64.b64encode(image_file.read()).decode('utf-8')
+    def _inference_image_bytes(self, image_path: str, *, normalize_histogram: bool = False,
+                               preprocessing: Optional[str] = None) -> bytes:
+        """Prepare the exact input bytes, also used by recognition diagnostics."""
+        encoded = None
+        mode = preprocessing or ('conditional' if normalize_histogram else 'raw')
+        if mode not in ('raw', 'conditional', 'stretch', 'clahe'):
+            raise ValueError(f'Unknown preprocessing mode: {mode}')
+        if mode != 'raw':
+            raw = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
+            if raw is None:
+                raise ValueError(f"Unable to read image: {image_path}")
+            if raw.ndim == 3:
+                raw = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+            lo, hi = np.percentile(raw, (1.0, 99.5))
+            full_scale = 255 if raw.dtype == np.uint8 else (1 << self.input_bit_depth) - 1
+            # Ignore isolated hot pixels when deciding whether the exposure needs help.
+            if mode in ('stretch', 'clahe') or hi < 0.50 * full_scale:
+                if hi <= lo:
+                    lo, hi = float(raw.min()), float(raw.max())
+                gray = (np.clip((raw.astype(np.float32) - lo) / max(hi - lo, 1.0), 0, 1) * 255).astype(np.uint8)
+                if mode != 'stretch':
+                    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+                ok, encoded = cv2.imencode('.png', gray)
+                if not ok:
+                    raise ValueError("Unable to encode normalized inference image")
+        if encoded is not None:
+            return encoded.tobytes()
+        else:
+            with open(image_path, "rb") as image_file:
+                return image_file.read()
+
+    def _infer_image(self, image_path: str, *, normalize_histogram: bool = False,
+                     preprocessing: Optional[str] = None):
+        """Send one image to the workflow and filter returned predictions by confidence."""
+        image_base64 = base64.b64encode(
+            self._inference_image_bytes(image_path, normalize_histogram=normalize_histogram,
+                                        preprocessing=preprocessing)
+        ).decode('utf-8')
 
         payload = {
             "api_key": self.api_key,
@@ -352,7 +390,7 @@ class ImageProcessor:
         response.raise_for_status()
         preds, anno = self._parse_inference_response(response.text)
 
-        preds = [p for p in preds if p.get("confidence", 0) > self.confidence_threshold]
+        preds = [p for p in preds if p.get("confidence", 0) >= self.confidence_threshold]
         return preds, anno
 
     # ------------------------------------------------------------------

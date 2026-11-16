@@ -28,11 +28,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Generate dense/dilute concentration estimates and a ratio-fit plot for a target "
-            "result run temperature using LED5 for droplets and LED6 for condensates."
+            "result run temperature using configurable droplet and condensate LED channels."
         )
     )
     parser.add_argument("result_run_id", type=int, help="Result run id")
     parser.add_argument("target_temperature", type=float, help="Target temperature in Celsius")
+    parser.add_argument(
+        "--droplet-led-channel", type=int, default=5,
+        help="LED channel used for droplet sizing (default: 5).",
+    )
+    parser.add_argument(
+        "--condensate-led-channel", type=int, default=6,
+        help="LED channel used for condensate sizing (default: 6).",
+    )
     parser.add_argument(
         "sample_number",
         nargs="?",
@@ -62,8 +70,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-droplets",
         type=int,
-        default=5,
-        help="Number of droplet crops per site from the seed image (default: 5).",
+        default=0,
+        help="Maximum droplet crops per site; 0 means all eligible droplets (default: 0).",
+    )
+    parser.add_argument(
+        "--min-droplet-width-fraction", type=float, default=0.03,
+        help="Minimum droplet width as a fraction of image width (default: 0.03).",
+    )
+    parser.add_argument(
+        "--max-droplet-width-fraction", type=float, default=0.12,
+        help="Maximum droplet width as a fraction of image width (default: 0.12).",
+    )
+    parser.add_argument(
+        "--confidence-threshold", type=float, default=0.93,
+        help="Roboflow confidence cutoff (default: 0.93).",
+    )
+    parser.add_argument(
+        "--min-edge-sharpness", type=float, default=0.125,
+        help="Require edge sharpness strictly greater than this in both channels (default: 0.125).",
+    )
+    parser.add_argument(
+        "--condensate-boundary-mode", choices=('radial_falloff', 'intensity_contour'),
+        default='radial_falloff',
+        help="Condensate sizing method; intensity_contour reproduces the pre-radial-filter analysis.",
+    )
+    parser.add_argument(
+        "--condensate-min-circularity", type=float, default=0.85,
+        help="Minimum condensate contour circularity (default: 0.85).",
+    )
+    parser.add_argument(
+        "--condensate-min-radial-support", type=float, default=0.75,
+        help="Minimum fraction of angles supporting the radial edge (default: 0.75).",
+    )
+    parser.add_argument(
+        "--condensate-radial-support-tolerance", type=float, default=0.08,
+        help="Allowed radial-edge deviation as a fraction of radius, with a 1.5 px floor (default: 0.08).",
     )
     parser.add_argument(
         "--axis-consistency-tolerance",
@@ -78,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug",
         action="store_true",
         default=False,
-        help="If set, save only the two selected measurement crops per site (LED5 + LED6) with overlays.",
+        help="Save two selected measurement crops per accepted crop, one per channel, with overlays.",
     )
     return parser
 
@@ -86,6 +127,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if not 0 < args.min_droplet_width_fraction < args.max_droplet_width_fraction <= 1:
+        parser.error("Droplet width fractions must satisfy 0 < min < max <= 1.")
+    if args.confidence_threshold is not None and not 0 <= args.confidence_threshold <= 1:
+        parser.error("Confidence threshold must be between 0 and 1.")
+    if not all(0 < value <= 1 for value in (
+        args.condensate_min_circularity, args.condensate_min_radial_support,
+        args.condensate_radial_support_tolerance,
+    )):
+        parser.error("Condensate circularity, radial support and radial tolerance must be in (0, 1].")
 
     config_path = args.config or _discover_default_config()
     config = AppConfig(config_path)
@@ -102,9 +152,35 @@ def main() -> int:
         output_directory=args.output_dir,
         temperature_tolerance=args.temperature_tolerance,
         max_droplets_per_site=args.max_droplets,
+        droplet_led_channel=args.droplet_led_channel,
+        condensate_led_channel=args.condensate_led_channel,
+        min_droplet_width_fraction=args.min_droplet_width_fraction,
+        max_droplet_width_fraction=args.max_droplet_width_fraction,
         axis_consistency_tolerance=args.axis_consistency_tolerance,
+        min_edge_sharpness=args.min_edge_sharpness,
+        condensate_min_circularity=args.condensate_min_circularity,
+        condensate_boundary_mode=args.condensate_boundary_mode,
+        condensate_min_radial_support=args.condensate_min_radial_support,
+        condensate_radial_support_tolerance=args.condensate_radial_support_tolerance,
         debug_save_crops=args.debug,
         progress_callback=lambda msg: print(msg, flush=True),
+    )
+    if args.confidence_threshold is not None:
+        analyzer.image_processor.confidence_threshold = args.confidence_threshold
+    print(
+        f"Condensate boundary mode: {args.condensate_boundary_mode}", flush=True,
+    )
+    print(
+        f"Condensate filter: circularity >= {args.condensate_min_circularity:.2f}; "
+        f"radial support >= {args.condensate_min_radial_support:.0%}; "
+        f"radial tolerance = {args.condensate_radial_support_tolerance:.0%}",
+        flush=True,
+    )
+    print(
+        f"Droplet width range: {args.min_droplet_width_fraction:.1%} to "
+        f"{args.max_droplet_width_fraction:.1%}; "
+        f"confidence cutoff: {analyzer.image_processor.confidence_threshold:.2f}",
+        flush=True,
     )
 
     try:

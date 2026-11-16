@@ -180,3 +180,6 @@ Thumbs.db
 *.temp
 *.bak
 *.backup
+
+# Local macOS virtual environment
+.venv-macos/

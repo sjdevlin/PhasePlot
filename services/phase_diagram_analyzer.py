@@ -44,6 +44,13 @@ class MeasurementCandidate:
     image_file_name: str
     crop_box: Tuple[int, int, int, int]
     image_path: str
+    circularity: Optional[float] = None
+    axis_ratio: Optional[float] = None
+    solidity: Optional[float] = None
+    condensate_to_dilute_contrast: Optional[float] = None
+    edge_sharpness: float = 0.0
+    boundary_gradient: float = 0.0
+    boundary_contrast: float = 0.0
 
 
 class PhaseDiagramAnalyzer:
@@ -54,9 +61,9 @@ class PhaseDiagramAnalyzer:
     2. Pull stack images at the target temperature for both LED channels.
     3. In LED5, pick the seed image with the highest total confidence among >=N
        goldilocks-zone droplets and take top crops from that image.
-    4. For each crop across both stacks, perform center-constrained circle fitting and
-       pick the slice with the highest fit score per channel.
-    5. Keep the best paired crop (one droplet channel slice + one condensate channel slice)
+    4. Fit droplet boundaries in LED5; segment bright inner condensates separately
+       in the condensate channel and reject irregular or unresolved bright regions.
+    5. Keep each valid crop pair using its sharpest valid boundary in each channel,
        and convert diameters to dense-phase volume fraction.
     6. Convert diameters into dense-phase volume fraction, fit a straight line vs concentration,
        and estimate dilute/dense concentrations from lever-rule intercepts.
@@ -69,18 +76,25 @@ class PhaseDiagramAnalyzer:
         image_directory: Optional[str] = None,
         output_directory: str = "outputs/phase_diagrams",
         temperature_tolerance: float = 0.15,
-        max_droplets_per_site: int = 10,
+        max_droplets_per_site: int = 0,
         crop_padding_fraction: float = 0.05,
         stack_gap_seconds: float = 2.0,
         droplet_led_channel: int = 5,
         condensate_led_channel: int = 6,
-        min_droplets_per_site: int = 5,
-        min_droplet_width_fraction: float = 0.05,
-        max_droplet_width_fraction: float = 0.15,
+        min_droplets_per_site: int = 1,
+        min_droplet_width_fraction: float = 0.03,
+        max_droplet_width_fraction: float = 0.12,
         axis_consistency_tolerance: float = 0.05,
         center_offset_penalty_weight: float = 2.0,
         max_center_offset_over_radius: float = 0.95,
         min_circle_fit_score: float = 12.0,
+        min_edge_sharpness: float = 0.125,
+        condensate_min_circularity: float = 0.85,
+        condensate_boundary_mode: str = "radial_falloff",
+        condensate_min_radial_support: float = 0.75,
+        condensate_radial_support_tolerance: float = 0.08,
+        condensate_min_axis_ratio: float = 0.90,
+        condensate_max_diameter_fraction: float = 0.90,
         debug_save_crops: bool = False,
         progress_callback: Optional[Callable[[str], None]] = None,
     ):
@@ -100,8 +114,26 @@ class PhaseDiagramAnalyzer:
         self.center_offset_penalty_weight = float(center_offset_penalty_weight)
         self.max_center_offset_over_radius = float(max_center_offset_over_radius)
         self.min_circle_fit_score = float(min_circle_fit_score)
+        self.min_edge_sharpness = float(min_edge_sharpness)
+        if not np.isfinite(self.min_edge_sharpness) or self.min_edge_sharpness < 0:
+            raise ValueError('min_edge_sharpness must be finite and nonnegative')
+        self.condensate_min_circularity = float(condensate_min_circularity)
+        if condensate_boundary_mode not in ('radial_falloff', 'intensity_contour'):
+            raise ValueError('Unknown condensate boundary mode')
+        self.condensate_boundary_mode = condensate_boundary_mode
+        self.condensate_min_radial_support = float(condensate_min_radial_support)
+        self.condensate_radial_support_tolerance = float(condensate_radial_support_tolerance)
+        self.condensate_min_axis_ratio = float(condensate_min_axis_ratio)
+        self.condensate_max_diameter_fraction = float(condensate_max_diameter_fraction)
+        if not all(0 < value <= 1 for value in (
+            self.condensate_min_circularity, self.condensate_min_axis_ratio,
+            self.condensate_min_radial_support, self.condensate_radial_support_tolerance,
+            self.condensate_max_diameter_fraction,
+        )):
+            raise ValueError('Condensate shape and diameter fractions must be in (0, 1]')
         self.debug_save_crops = bool(debug_save_crops)
         self.image_processor = ImageProcessor(self.db)
+        self.image_processor.confidence_threshold = 0.93
         self.progress_callback = progress_callback
 
     def _progress(self, message: str) -> None:
@@ -277,7 +309,7 @@ class PhaseDiagramAnalyzer:
                 f"Check image paths and condensate visibility for this temperature. Details: {reasons_text}"
             )
 
-        sample_summary = self._aggregate_by_sample(site_measurements)
+        sample_summary = self._aggregate_by_concentration(site_measurements)
         fit_result = self._fit_dense_fraction_line(sample_summary)
         self._progress(
             f"[PhaseDiagramAnalyzer] Aggregated {len(site_measurements)} valid site(s) across "
@@ -297,6 +329,23 @@ class PhaseDiagramAnalyzer:
             "target_temperature_c": target_temperature,
             "temperature_tolerance_c": self.temperature_tolerance,
             "axis_consistency_tolerance": self.axis_consistency_tolerance,
+            "detection_preprocessing": "percentile_stretch_then_clahe",
+            "stack_selection": "maximum_raw_boundary_gradient_after_quality_gates",
+            "min_edge_sharpness_exclusive": self.min_edge_sharpness,
+            "detection_confidence_threshold": self.image_processor.confidence_threshold,
+            "min_droplet_width_fraction": self.min_droplet_width_fraction,
+            "max_droplet_width_fraction": self.max_droplet_width_fraction,
+            "condensate_min_circularity": self.condensate_min_circularity,
+            "condensate_min_radial_support": self.condensate_min_radial_support,
+            "condensate_radial_support_tolerance": self.condensate_radial_support_tolerance,
+            "condensate_min_axis_ratio": self.condensate_min_axis_ratio,
+            "condensate_max_diameter_fraction": self.condensate_max_diameter_fraction,
+            "condensate_boundary_mode": self.condensate_boundary_mode,
+            "condensate_boundary_filter": (
+                "radial_falloff_refinement_reject_outer_droplet_edge"
+                if self.condensate_boundary_mode == 'radial_falloff'
+                else "intensity_contour_without_radial_refinement"
+            ),
             "debug_save_crops": self.debug_save_crops,
             "droplet_led_channel": self.droplet_led_channel,
             "condensate_led_channel": self.condensate_led_channel,
@@ -306,6 +355,8 @@ class PhaseDiagramAnalyzer:
             "fit": fit_result,
             "site_measurements": site_measurements,
             "sample_summary": sample_summary,
+            "plot_grouping": "starting_concentration",
+            "plot_error_bars": "pooled_reading_standard_deviation",
             "dropped_sites": dropped_sites,
             "plot_path": str(plot_path),
         }
@@ -442,11 +493,6 @@ class PhaseDiagramAnalyzer:
         seed_image, selected_seeds, seed_goldilocks_count, seed_reason = self._select_seed_image_and_crops(droplet_event)
         if seed_image is None:
             return None, seed_reason or "failed to select seed image in droplet channel"
-        if len(selected_seeds) < self.max_droplets_per_site:
-            return (
-                None,
-                f"only {len(selected_seeds)} droplets available in seed image, required {self.max_droplets_per_site}",
-            )
 
         ref_path = self._resolve_image_path(seed_image.file_path)
         if ref_path is None:
@@ -457,10 +503,12 @@ class PhaseDiagramAnalyzer:
         max_h, max_w = ref_arr.shape[:2]
 
         crop_boxes: List[Tuple[int, int, int, int]] = []
+        expected_diameters: List[float] = []
         for seed in selected_seeds:
             crop_box = self._make_crop_box(seed, width=max_w, height=max_h)
             if crop_box is not None:
                 crop_boxes.append(crop_box)
+                expected_diameters.append(2 * seed.radius)
         if not crop_boxes:
             return None, "droplet crops could not be generated"
         self._progress(
@@ -475,7 +523,7 @@ class PhaseDiagramAnalyzer:
         missing_droplet_image_count = 0
         missing_condensate_image_count = 0
 
-        # First pass: for each crop, pick the LED5 slice with best circle fit score.
+        # First pass: pick the sharpest valid droplet boundary per crop.
         for image_idx, image in enumerate(droplet_event, start=1):
             if image_idx == 1 or image_idx == len(droplet_event) or image_idx % 5 == 0:
                 self._progress(
@@ -501,8 +549,17 @@ class PhaseDiagramAnalyzer:
                 droplet_measurement, droplet_reject_reason = self._measure_circle_centered(
                     crop_gray=crop,
                     max_diameter_px=None,
+                    expected_diameter_px=expected_diameters[crop_idx],
                 )
                 score = None
+                droplet_edge_sharpness = None
+                if droplet_measurement is not None:
+                    droplet_measurement.update(self._boundary_in_context(arr, crop_box, droplet_measurement))
+                    droplet_edge_sharpness = droplet_measurement['edge_sharpness']
+                    droplet_measurement['edge_sharpness'] = droplet_edge_sharpness
+                    if not self._passes_edge_threshold(droplet_edge_sharpness):
+                        droplet_reject_reason = 'droplet_edge_sharpness_below_or_equal_to_threshold'
+                        droplet_measurement = None
                 if droplet_measurement is not None:
                     droplet_candidate = self._build_candidate(
                         image=image,
@@ -514,11 +571,7 @@ class PhaseDiagramAnalyzer:
                     best_droplet = crop_best[crop_idx]["droplet"]
                     if (
                         best_droplet is None
-                        or droplet_candidate.fit_score > best_droplet.fit_score
-                        or (
-                            np.isclose(droplet_candidate.fit_score, best_droplet.fit_score)
-                            and droplet_candidate.diameter_px > best_droplet.diameter_px
-                        )
+                        or droplet_candidate.boundary_gradient > best_droplet.boundary_gradient
                     ):
                         crop_best[crop_idx]["droplet"] = droplet_candidate
                     score = droplet_candidate.fit_score
@@ -526,6 +579,9 @@ class PhaseDiagramAnalyzer:
                 debug_rows.append(
                     {
                         "channel_key": "droplet",
+                        "boundary_gradient": droplet_measurement.get('boundary_gradient') if droplet_measurement else None,
+                        "boundary_contrast": droplet_measurement.get('boundary_contrast') if droplet_measurement else None,
+                        "edge_sharpness": droplet_edge_sharpness,
                         "led_number": self.droplet_led_channel,
                         "sample_id": sample_id,
                         "site_number": site_number,
@@ -563,7 +619,7 @@ class PhaseDiagramAnalyzer:
                     }
                 )
 
-        # Second pass: for each crop, pick the LED6 slice with best circle fit score.
+        # Second pass: independently pick the sharpest valid condensate boundary.
         for image_idx, image in enumerate(condensate_event, start=1):
             if image_idx == 1 or image_idx == len(condensate_event) or image_idx % 5 == 0:
                 self._progress(
@@ -589,11 +645,19 @@ class PhaseDiagramAnalyzer:
                 best_droplet_for_crop = crop_best[crop_idx]["droplet"]
                 if best_droplet_for_crop is None:
                     continue
-                condensate_measurement, condensate_reject_reason = self._measure_circle_centered(
-                    crop_gray=crop,
-                    max_diameter_px=0.92 * best_droplet_for_crop.diameter_px,
+                condensate_measurement, condensate_reject_reason = self._measure_condensate(
+                    crop_gray=arr[y0:y1, x0:x1],
+                    droplet=best_droplet_for_crop,
                 )
                 score = None
+                condensate_edge_sharpness = None
+                if condensate_measurement is not None:
+                    condensate_measurement.update(self._boundary_in_context(arr, crop_box, condensate_measurement))
+                    condensate_edge_sharpness = condensate_measurement['edge_sharpness']
+                    condensate_measurement['edge_sharpness'] = condensate_edge_sharpness
+                    if not self._passes_edge_threshold(condensate_edge_sharpness):
+                        condensate_reject_reason = 'condensate_edge_sharpness_below_or_equal_to_threshold'
+                        condensate_measurement = None
                 if condensate_measurement is not None:
                     condensate_candidate = self._build_candidate(
                         image=image,
@@ -605,11 +669,7 @@ class PhaseDiagramAnalyzer:
                     best_condensate = crop_best[crop_idx]["condensate"]
                     if (
                         best_condensate is None
-                        or condensate_candidate.fit_score > best_condensate.fit_score
-                        or (
-                            np.isclose(condensate_candidate.fit_score, best_condensate.fit_score)
-                            and condensate_candidate.diameter_px > best_condensate.diameter_px
-                        )
+                        or condensate_candidate.boundary_gradient > best_condensate.boundary_gradient
                     ):
                         crop_best[crop_idx]["condensate"] = condensate_candidate
                     score = condensate_candidate.fit_score
@@ -617,6 +677,11 @@ class PhaseDiagramAnalyzer:
                 debug_rows.append(
                     {
                         "channel_key": "condensate",
+                        "boundary_gradient": condensate_measurement.get('boundary_gradient') if condensate_measurement else None,
+                        "boundary_contrast": condensate_measurement.get('boundary_contrast') if condensate_measurement else None,
+                        "edge_sharpness": condensate_edge_sharpness,
+                        **{key: condensate_measurement.get(key) if condensate_measurement else None
+                           for key in ('circularity', 'axis_ratio', 'solidity', 'condensate_to_dilute_contrast')},
                         "led_number": self.condensate_led_channel,
                         "sample_id": sample_id,
                         "site_number": site_number,
@@ -930,7 +995,9 @@ class PhaseDiagramAnalyzer:
                 "goldilocks-zone droplets",
             )
 
-        selected = sorted(best_seeds, key=lambda s: (s.confidence, s.radius), reverse=True)[: self.max_droplets_per_site]
+        selected = sorted(best_seeds, key=lambda s: (s.confidence, s.radius), reverse=True)
+        if self.max_droplets_per_site > 0:
+            selected = selected[: self.max_droplets_per_site]
         return best_image, selected, len(best_seeds), None
 
     def _filter_goldilocks_seeds(
@@ -974,15 +1041,16 @@ class PhaseDiagramAnalyzer:
         seeds: List[DropletSeed] = []
 
         try:
-            predictions, _ = self.image_processor._infer_image(str(image_path))
-        except Exception:
+            predictions, _ = self.image_processor._infer_image(str(image_path), preprocessing='clahe')
+        except Exception as exc:
+            self._progress(f"Roboflow inference failed for {image_path.name}: {type(exc).__name__}")
             return []
 
         for pred in predictions:
             if self.image_processor._is_touching_edge(pred, w, h):
                 continue
             radius = 0.5 * float(max(pred.get("width", 0.0), pred.get("height", 0.0)))
-            if radius <= 20:
+            if radius <= 2:
                 continue
             seeds.append(
                 DropletSeed(
@@ -1024,12 +1092,19 @@ class PhaseDiagramAnalyzer:
             inlier_fraction=float(measurement["inlier_fraction"]),
             radial_std_px=float(measurement["radial_std_px"]),
             edge_strength=float(measurement["edge_strength"]),
+            edge_sharpness=float(measurement.get('edge_sharpness', 0.0)),
+            boundary_gradient=float(measurement.get('boundary_gradient', 0.0)),
+            boundary_contrast=float(measurement.get('boundary_contrast', 0.0)),
             crop_index=int(crop_index),
             image_id=int(image.id),
             stack_number=int(image.stack_number if image.stack_number is not None else -1),
             image_file_name=Path(image.file_path).name,
             crop_box=crop_box,
             image_path=str(image_path),
+            circularity=measurement.get('circularity'),
+            axis_ratio=measurement.get('axis_ratio'),
+            solidity=measurement.get('solidity'),
+            condensate_to_dilute_contrast=measurement.get('condensate_to_dilute_contrast'),
         )
 
     @staticmethod
@@ -1045,11 +1120,228 @@ class PhaseDiagramAnalyzer:
         )
         return sampled.reshape(-1)
 
+    def _passes_edge_threshold(self, value: float) -> bool:
+        return bool(np.isfinite(value) and value > self.min_edge_sharpness)
+
+    @classmethod
+    def _boundary_sharpness(cls, crop: np.ndarray, circle: Dict[str, float]) -> float:
+        """Contrast-normalized edge quality, used only as a validity gate."""
+        return cls._boundary_metrics(crop, circle)['edge_sharpness']
+
+    @classmethod
+    def _boundary_in_context(cls, image, crop_box, circle):
+        x0, y0, x1, y1 = crop_box
+        margin = max(12, int(np.ceil(.4 * circle['radius_px'])))
+        left, top = max(0, x0-margin), max(0, y0-margin)
+        roi = image[top:min(image.shape[0], y1+margin), left:min(image.shape[1], x1+margin)]
+        translated = dict(circle, center_x=circle['center_x']+x0-left,
+                          center_y=circle['center_y']+y0-top)
+        return cls._boundary_metrics(roi, translated)
+
+    @classmethod
+    def _boundary_metrics(cls, crop: np.ndarray, circle: Dict[str, float]) -> Dict[str, float]:
+        """Measure the boundary on raw data; keep gradient ranking separate from quality."""
+        empty = dict(edge_sharpness=0.0, boundary_gradient=0.0, boundary_contrast=0.0)
+        if crop.ndim == 3:
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        raw = crop.astype(np.float32)
+        smooth = cv2.GaussianBlur(raw, (5, 5), 1.0)
+        gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3) / 8
+        gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3) / 8
+        cx, cy, radius = circle['center_x'], circle['center_y'], circle['radius_px']
+        theta = np.linspace(0, 2*np.pi, 180, endpoint=False)
+        dx, dy = np.cos(theta), np.sin(theta)
+        delta = max(3., .15 * radius)
+        outer_x, outer_y = cx + (radius+delta)*dx, cy + (radius+delta)*dy
+        valid = (outer_x >= 1) & (outer_x < raw.shape[1]-1) & (outer_y >= 1) & (outer_y < raw.shape[0]-1)
+        if np.count_nonzero(valid) < 90:
+            return empty
+        dx, dy = dx[valid], dy[valid]
+        inner_radius = max(0., radius-delta)
+        inner = cls._sample_image_values(smooth, cx+inner_radius*dx, cy+inner_radius*dy)
+        outer = cls._sample_image_values(smooth, cx+(radius+delta)*dx, cy+(radius+delta)*dy)
+        contrast = float(np.median(inner-outer))
+        residual = raw-smooth
+        noise = float(1.4826*np.median(np.abs(residual-np.median(residual))))
+        if contrast <= max(5*noise, 1e-6):
+            return dict(empty, boundary_contrast=contrast)
+        strengths = []
+        band = max(2., .08 * radius)
+        for offset in np.arange(-band, band+.5, .5):
+            x, y = cx+(radius+offset)*dx, cy+(radius+offset)*dy
+            radial = -(cls._sample_image_values(gx, x, y)*dx + cls._sample_image_values(gy, x, y)*dy)
+            strengths.append(np.maximum(radial, 0))
+        gradient = float(np.median(np.max(strengths, axis=0)))
+        return dict(edge_sharpness=gradient/contrast, boundary_gradient=gradient,
+                    boundary_contrast=contrast)
+
+    def _refine_condensate_edge(self, smooth, cx, cy, radius, droplet, noise):
+        """Locate the radial falloff, not an arbitrary intensity isocontour."""
+        angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+        # Search beyond the seed contour: a small interior isocontour must not
+        # hide a stronger outer edge simply because it lies outside a local window.
+        offset = float(np.hypot(cx-droplet.center_x, cy-droplet.center_y))
+        radii = np.arange(max(2., .55 * radius), droplet.radius_px+offset+3., .25)
+        x = cx + radii[:, None] * np.cos(angles)
+        y = cy + radii[:, None] * np.sin(angles)
+        valid = (x >= 1) & (y >= 1) & (x < smooth.shape[1]-2) & (y < smooth.shape[0]-2)
+        profiles = cv2.remap(smooth, x.astype(np.float32), y.astype(np.float32),
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        gradients = -np.gradient(profiles, .25, axis=0)
+        gradients[~valid] = -np.inf
+        peaks = np.argmax(gradients, axis=0)
+        edge_r = radii[peaks]
+        strength = gradients[peaks, np.arange(len(angles))]
+        median_r = float(np.median(edge_r))
+        support = ((peaks > 2) & (peaks < len(radii)-3)
+                   & (np.abs(edge_r-median_r) <= max(
+                       1.5, self.condensate_radial_support_tolerance*median_r))
+                   & (strength > max(noise, 1e-6)))
+        if np.mean(support) < self.condensate_min_radial_support:
+            return None, 'condensate_boundary_unresolved_radial_support'
+        points = np.column_stack((cx+edge_r[support]*np.cos(angles[support]),
+                                  cy+edge_r[support]*np.sin(angles[support])))
+        origin = points.mean(axis=0)
+        centered = points-origin
+        solution = np.linalg.lstsq(
+            np.column_stack((2*centered, np.ones(len(points)))),
+            np.sum(centered**2, axis=1), rcond=None,
+        )[0]
+        rx, ry = solution[:2]+origin
+        distances = np.hypot(points[:, 0]-rx, points[:, 1]-ry)
+        rr = float(np.median(distances))
+        if rr < 3 or np.percentile(np.abs(distances-rr), 95) > .08*rr:
+            return None, 'condensate_boundary_unresolved_radial_circle'
+        offset = float(np.hypot(rx-droplet.center_x, ry-droplet.center_y))
+        if (rr > self.condensate_max_diameter_fraction*droplet.radius_px
+                or offset+rr > .98*droplet.radius_px):
+            return None, 'condensate_boundary_unresolved_at_droplet_edge'
+        return (float(rx), float(ry), rr, points), None
+
+    def _measure_condensate(
+        self, *, crop_gray: np.ndarray, droplet: MeasurementCandidate,
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """Measure a bright, circular connected region above the local dilute phase."""
+        if crop_gray.ndim == 3:
+            crop_gray = cv2.cvtColor(crop_gray, cv2.COLOR_BGR2GRAY)
+        raw = crop_gray.astype(np.float32)
+        if min(raw.shape) < 16:
+            return None, 'condensate_crop_too_small'
+        smooth = cv2.GaussianBlur(raw, (5, 5), 1.0)
+        yy, xx = np.indices(raw.shape)
+        rho = np.hypot(xx - droplet.center_x, yy - droplet.center_y)
+        radius = droplet.radius_px
+        interior = rho < .98 * radius
+        # Leave room for a condensate occupying up to 90% of droplet diameter.
+        annulus = (rho > .92 * radius) & (rho < .98 * radius)
+        if np.count_nonzero(annulus) < 20:
+            return None, 'insufficient_dilute_phase_background'
+        background = float(np.median(smooth[annulus]))
+        # Estimate camera noise before smoothing, independently of broad intensity structure.
+        residual = (raw - smooth)[annulus]
+        noise = max(1e-6, float(1.4826 * np.median(np.abs(residual - np.median(residual)))))
+        peak = float(np.percentile(smooth[interior], 99.5))
+        contrast = peak - background
+        if contrast <= max(5 * noise, .15 * max(abs(background), 1.0)):
+            return None, 'no_distinct_bright_condensate_above_dilute_phase'
+        signal = np.clip((smooth - background) / contrast, 0, 1)
+        values = (signal[interior] * 255).astype(np.uint8)
+        otsu, _ = cv2.threshold(values, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        threshold = max(.30, otsu / 255, 5 * noise / contrast)
+        binary = ((signal > threshold) & interior).astype(np.uint8) * 255
+        contours, hierarchy = cv2.findContours(binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        candidates = []
+        reasons = []
+        for index, contour in enumerate(contours):
+            if hierarchy[0][index][3] != -1:
+                continue
+            area = float(cv2.contourArea(contour))
+            if area < 30 or len(contour) < 12:
+                continue
+            perimeter = float(cv2.arcLength(contour, True))
+            circularity = 4 * np.pi * area / max(perimeter ** 2, 1e-6)
+            ellipse = cv2.fitEllipse(contour)
+            axis_ratio = min(ellipse[1]) / max(max(ellipse[1]), 1e-6)
+            hull_area = float(cv2.contourArea(cv2.convexHull(contour)))
+            solidity = area / max(hull_area, 1e-6)
+            if (circularity < self.condensate_min_circularity
+                    or axis_ratio < self.condensate_min_axis_ratio or solidity < .95):
+                reasons.append('non_circular_condensate')
+                continue
+            if hierarchy[0][index][2] != -1:
+                # Reject rings and sizeable internal holes rather than fitting their outer envelope.
+                child = hierarchy[0][index][2]
+                holes = 0.0
+                while child != -1:
+                    holes += cv2.contourArea(contours[child])
+                    child = hierarchy[0][child][0]
+                if holes > .03 * area:
+                    reasons.append('condensate_has_internal_holes')
+                    continue
+            points = contour[:, 0, :].astype(float)
+            origin = points.mean(axis=0)
+            centered = points - origin
+            solution = np.linalg.lstsq(
+                np.column_stack((2 * centered, np.ones(len(points)))),
+                np.sum(centered ** 2, axis=1), rcond=None,
+            )[0]
+            cx, cy = solution[:2] + origin
+            distances = np.hypot(points[:, 0] - cx, points[:, 1] - cy)
+            r = float(np.median(distances))
+            error = np.abs(distances - r)
+            if r < 3 or np.percentile(error, 95) > .08 * r:
+                reasons.append('non_circular_condensate_boundary')
+                continue
+            if self.condensate_boundary_mode == 'radial_falloff':
+                refined, reason = self._refine_condensate_edge(smooth, cx, cy, r, droplet, noise)
+                if refined is None:
+                    reasons.append(reason)
+                    continue
+                cx, cy, r, points = refined
+                distances = np.hypot(points[:, 0]-cx, points[:, 1]-cy)
+                error = np.abs(distances-r)
+            offset = float(np.hypot(cx - droplet.center_x, cy - droplet.center_y))
+            if (2 * r > self.condensate_max_diameter_fraction * droplet.diameter_px
+                    or offset + r > .98 * radius):
+                reasons.append('bright_region_not_separate_from_droplet_boundary')
+                continue
+            local_r = np.hypot(xx - cx, yy - cy)
+            inside = local_r < .8 * r
+            outside = (local_r > r + max(1.0, .02 * radius)) & (local_r < 1.35 * r) & interior
+            if np.count_nonzero(outside) < 10:
+                continue
+            inside_level = float(np.median(smooth[inside]))
+            outside_level = float(np.median(smooth[outside]))
+            if inside_level - outside_level < max(5 * noise, .20 * contrast):
+                reasons.append('insufficient_condensate_to_dilute_contrast')
+                continue
+            # Candidate quality; the caller ranks planes by raw boundary gradient.
+            normalized = (smooth - background) / contrast
+            gx = cv2.Sobel(normalized, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(normalized, cv2.CV_32F, 0, 1, ksize=3)
+            px, py = points[:, 0].astype(int), points[:, 1].astype(int)
+            edge = float(np.median(np.hypot(gx[py, px], gy[py, px])))
+            std = float(np.std(distances))
+            inliers = float(np.mean(error <= max(1, .05 * r)))
+            score = edge * circularity * inliers / (1 + std / r)
+            candidates.append(dict(
+                diameter_px=2*r, radius_px=r, center_x=float(cx), center_y=float(cy),
+                fit_score=score, fit_score_raw=score, inlier_fraction=inliers,
+                radial_std_px=std, edge_strength=edge, center_offset_px=offset,
+                center_offset_over_radius=offset/r, circularity=float(circularity),
+                axis_ratio=float(axis_ratio), solidity=float(solidity),
+                condensate_to_dilute_contrast=inside_level-outside_level,
+            ))
+        if not candidates:
+            return None, ';'.join(sorted(set(reasons))) or 'no_bright_condensate_component'
+        return max(candidates, key=lambda item: item['fit_score']), None
+
     def _measure_circle_centered(
         self,
         *,
         crop_gray: np.ndarray,
         max_diameter_px: Optional[float],
+        expected_diameter_px: Optional[float] = None,
     ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
         h, w = crop_gray.shape[:2]
         min_dim = float(min(h, w))
@@ -1077,6 +1369,10 @@ class PhaseDiagramAnalyzer:
             r_max = min(r_max_default, 0.5 * float(max_diameter_px))
         else:
             r_max = r_max_default
+        if expected_diameter_px is not None:
+            # Track the outer droplet, rather than switching to a small bright feature.
+            r_min = max(r_min, .40 * expected_diameter_px)
+            r_max = min(r_max, .60 * expected_diameter_px)
         if r_max <= r_min + 2.0:
             return None, "invalid_radius_search_range"
 
@@ -1256,8 +1552,15 @@ class PhaseDiagramAnalyzer:
             "inlier_fraction",
             "radial_std_px",
             "edge_strength",
+            "edge_sharpness",
+            "boundary_gradient",
+            "boundary_contrast",
             "center_offset_px",
             "center_offset_over_radius",
+            "circularity",
+            "axis_ratio",
+            "solidity",
+            "condensate_to_dilute_contrast",
         ]
 
         with out_path.open("w", newline="", encoding="utf-8") as fh:
@@ -1301,9 +1604,8 @@ class PhaseDiagramAnalyzer:
         image = cv2.imread(candidate.image_path, cv2.IMREAD_UNCHANGED)
         if image is None:
             return None
-        gray = self._to_uint8(image)
         x0, y0, x1, y1 = candidate.crop_box
-        crop = gray[y0:y1, x0:x1]
+        crop = self._to_uint8(image[y0:y1, x0:x1])
         if crop.size == 0:
             return None
         vis = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
@@ -1334,8 +1636,8 @@ class PhaseDiagramAnalyzer:
 
         text = (
             f"d={candidate.diameter_px:.2f}px "
-            f"fit={candidate.fit_score:.2f} "
-            f"inlier={candidate.inlier_fraction:.2f}"
+            f"edge={candidate.edge_sharpness:.3f}"
+            f" grad={candidate.boundary_gradient:.0f}"
         )
         cv2.putText(vis, text, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
         return vis
@@ -1380,15 +1682,19 @@ class PhaseDiagramAnalyzer:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _aggregate_by_sample(site_measurements: Sequence[Dict]) -> List[Dict]:
-        per_sample: Dict[int, List[Dict]] = {}
+    def _aggregate_by_concentration(site_measurements: Sequence[Dict]) -> List[Dict]:
+        """Pool individual crop readings from all contributing sites at the same concentration."""
+        grouped: Dict[Tuple[str, float], List[Dict]] = {}
         for item in site_measurements:
-            per_sample.setdefault(int(item["sample_id"]), []).append(item)
+            concentration = item.get('ns_concentration_uM')
+            key = (('concentration', float(concentration)) if concentration is not None
+                   else ('missing_concentration', int(item['sample_id'])))
+            grouped.setdefault(key, []).append(item)
 
         summary: List[Dict] = []
-        for sample_id, rows in per_sample.items():
-            conc_values = [r.get("ns_concentration_uM") for r in rows if r.get("ns_concentration_uM") is not None]
-            concentration = float(np.mean(conc_values)) if conc_values else None
+        for key, rows in grouped.items():
+            concentration = key[1] if key[0] == 'concentration' else None
+            sample_ids = sorted({int(row['sample_id']) for row in rows})
 
             # Use all accepted per-crop measurements (stack-derived readings) to
             # estimate central tendency and uncertainty for each concentration point.
@@ -1413,7 +1719,8 @@ class PhaseDiagramAnalyzer:
             mean_dense_fraction = float(np.mean(dense_fractions)) if dense_fractions else None
             summary.append(
                 {
-                    "sample_id": sample_id,
+                    "sample_ids": sample_ids,
+                    "sample_count": len(sample_ids),
                     "ns_concentration_uM": concentration,
                     "site_count": len(rows),
                     "reading_count": len(dense_fractions),
@@ -1512,14 +1819,19 @@ class PhaseDiagramAnalyzer:
             label="Measured mean ±1 SD",
         )
 
-        for row in sample_summary:
+        for index, row in enumerate(sample_summary):
             c = row.get("ns_concentration_uM")
             f = row.get("mean_dense_phase_fraction")
             n = row.get("site_count", 0)
             n_read = row.get("reading_count", 0)
             if c is None or f is None:
                 continue
-            ax.text(float(c), float(f), f" sites={n}, reads={n_read}", fontsize=8, va="bottom")
+            ax.annotate(
+                f"{n} sites\n{n_read} reads", (float(c), float(f)),
+                xytext=(0, 12 if index % 2 == 0 else -28), textcoords='offset points',
+                fontsize=7, ha='right' if index == len(sample_summary)-1 else 'center',
+                va='bottom' if index % 2 == 0 else 'top',
+            )
 
         if fit_result.get("success", False):
             slope = float(fit_result["slope"])
@@ -1531,7 +1843,7 @@ class PhaseDiagramAnalyzer:
             ax.plot(fit_x, fit_y, "--", color="tab:red", label="Linear fit")
 
             txt = (
-                f"y = {slope:.5f}x + {intercept:.5f}\n"
+                f"y = {slope:.5f}x {intercept:+.5f}\n"
                 f"R² = {fit_result['r_squared']:.4f}\n"
                 f"Dilute = {fit_result['dilute_concentration_uM']:.3f} uM\n"
                 f"Dense = {fit_result['dense_concentration_uM']:.3f} uM"

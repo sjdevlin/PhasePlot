@@ -325,13 +325,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Create RGB composite droplet/condensate crop images from z-stacks. "
-            "LED5 (droplet) is written to green, LED6 (condensate) to red."
+            "The droplet channel is written to green and the condensate channel to red."
         )
     )
     parser.add_argument("result_run_id", type=int, help="Result run id")
     parser.add_argument("temperature", type=float, help="Target temperature in Celsius")
     parser.add_argument("sample_number", type=int, help="Sample id to process")
     parser.add_argument("output_dir", type=str, help="Directory to save composite PNG images")
+    parser.add_argument("--droplet-led", type=int, default=5, help="Droplet LED channel (default: 5)")
+    parser.add_argument("--condensate-led", type=int, default=6, help="Condensate LED channel (default: 6)")
     parser.add_argument(
         "--config",
         type=str,
@@ -364,8 +366,10 @@ def main() -> int:
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    droplet_led = 5
-    condensate_led = 6
+    droplet_led = args.droplet_led
+    condensate_led = args.condensate_led
+    if droplet_led == condensate_led:
+        raise ValueError("Droplet and condensate LED channels must be different.")
 
     analyzer = PhaseDiagramAnalyzer(
         db_service=db,
@@ -402,7 +406,7 @@ def main() -> int:
 
     if not images:
         print(
-            "No matching images found for the requested run/temperature/sample and LED channels 5/6.",
+            f"No matching images found for the requested run/temperature/sample and LED channels {droplet_led}/{condensate_led}.",
             file=sys.stderr,
         )
         return 1
