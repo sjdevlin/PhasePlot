@@ -36,7 +36,7 @@ class PeltierController:
         command += "<sensor>RTD</sensor>"
         command += f"<max_duty_cycle>{self.max_duty_cycle:g}</max_duty_cycle>"
         command += f"<kp>{self.kp:g}</kp>"
-        command += f"<ki>{self.ki:g}</ki>"
+        command += f"<ti>{self.ki:g}</ti>"
         command += "</feedback>"
         command += "</pwr>"
         command += f"</{self.name}>"

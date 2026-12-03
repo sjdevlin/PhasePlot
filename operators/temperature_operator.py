@@ -312,14 +312,21 @@ class TemperatureOperator:
                         with self.shared_lock:
                             self.time_at_temperature[sample.id] = seconds_at_target
 
-                if error > 1.0:
+                if peltier:
+                    pid_output, _, _, _ = pid_calculators[sample.id].update(
+                        error, dt, output_limits=(0, max_intensity)
+                    )
+                    intensity = int(pid_output)
+                elif error > 1.0:
                     intensity = max_intensity
                     pid_calculators[sample.id].reset()
-                elif error < -1.0 or (peltier and error <= 0):
+                elif error < -1.0:
                     intensity = 0
                     pid_calculators[sample.id].reset()
                 else:
-                    pid_output, _, _, _ = pid_calculators[sample.id].update(error, dt)
+                    pid_output, _, _, _ = pid_calculators[sample.id].update(
+                        error, dt, output_limits=(0, max_intensity)
+                    )
                     intensity = max(0, min(int(pid_output), max_intensity))
 
                 if not self.annealer_controller.apply_heat(index=heater_index, intensity=intensity) and peltier:

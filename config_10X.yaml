@@ -72,15 +72,15 @@ movie2tiff_compression: tiff_lzw
 
 #Peltier settings
 Peltier_present: true
-Peltier_Kp: 700
+Peltier_Kp: 600
 Peltier_Ki: 5
 Peltier_Max_Duty_Cycle: 0.33
-Peltier_offset: -1.75
-Peltier_initial_settle_minutes: 5
-Peltier_initial_soak_minutes: 5
-Peltier_initial_timeout_minutes: 30
+Peltier_offset: -2.0
+Peltier_initial_settle_minutes: 3
+Peltier_initial_soak_minutes: 2
+Peltier_initial_timeout_minutes: 10
 # Well heater intensity cap while the plate is active (normal cap is 200).
-Peltier_max_heat_intensity: 150
+Peltier_max_heat_intensity: 200
 # Software shutdown threshold above the current well target during the ramp.
 Peltier_overtemperature_margin_c: 3.0
 # Optional absolute well cutoff, in C, based on the installed hardware.
@@ -110,9 +110,9 @@ annealer_port: /dev/ttyACM1 # linux
 #for port in /dev/ttyACM*; do echo "=== $port ==="; udevadm info --name=$port | grep -E "ID_VENDOR|ID_MODEL|ID_SERIAL" | head -5; done
 
 annealer_baudrate: 115200
-annealer_retries: 2
+annealer_retries: 3
 annealer_timeout: 2
-annealer_serial_delay: 0.2
+annealer_serial_delay: 0.1
 annealer_heat: "H"
 annealer_get_temp: "T"
 annealer_get_address: "C"
@@ -121,7 +121,7 @@ annealer_get_serial_number: "N"
 annealer_set_serial_number: "S"
 annealer_get_num_wells: "W"
 celsius_multiplier: 0.005
-max_heat_intensity: 200
+max_heat_intensity: 150
 calibration_min_temp_rise: 2.0 # rem to chnage this
 calibration_heating_time: 15.0 # rem to change this
 
@@ -133,7 +133,7 @@ temperature_poll_interval_seconds: 1.0
 
 # Annealer PID settings
 kp: 100.0
-ki: 5
+ki: 4
 kd: 0
 
 # Stack quality control (exposure times in microseconds; gain in dB).
