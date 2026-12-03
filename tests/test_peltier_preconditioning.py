@@ -17,8 +17,13 @@ class PeltierPreconditioningTests(unittest.TestCase):
         op.temperature_profile = SimpleNamespace(start_temp=15, end_temp=30)
         op.experiment = SimpleNamespace(id=1, sample=[SimpleNamespace(id=1, well_row="A", well_column=1)])
         op.annealer_parameters = SimpleNamespace(wells=[
-            SimpleNamespace(well_row="A", well_column=1, sensor_address="sensor", calibration_factor=0),
+            SimpleNamespace(well_row="A", well_column=1, active=True, sensor_address="sensor", calibration_factor=0),
         ])
+        op.experiment.sample.append(SimpleNamespace(id=2, well_row="A", well_column=2))
+        op.annealer_parameters.wells.append(
+            SimpleNamespace(well_row="A", well_column=2, active=False, sensor_address=None)
+        )
+        op.sample_wells = op._active_sample_wells()
         op.result_set = SimpleNamespace(id=1)
         op.result_run = SimpleNamespace(status="Running", pid_kp=1, pid_ki=0, pid_kd=0)
         op.annealer_controller = Mock()
@@ -45,6 +50,7 @@ class PeltierPreconditioningTests(unittest.TestCase):
     def test_qualification_restarts_after_well_warms(self):
         self.simulate([16, 15, 15.1, 15, 14.9, 15], lambda: self.op._precondition_plate(.2, 1))
         self.assertEqual(self.clock, 5)
+        self.assertEqual(self.op.annealer_controller.get_temperature_celsius.call_count, 6)
         self.op.peltier_controller.set_temperature.assert_called_once_with(13.5)
         self.op.annealer_controller.zero_all_wells.assert_called_once()
         self.op.annealer_controller.apply_heat.assert_not_called()

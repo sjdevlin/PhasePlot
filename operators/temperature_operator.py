@@ -65,6 +65,25 @@ class TemperatureOperator:
             raise RuntimeError(f"Annealer serial {serial_number} not found in database")
 
         self.result_run.annealer_id = self.annealer_parameters.id
+        self.sample_wells = self._active_sample_wells()
+
+    def _active_sample_wells(self):
+        wells = {(well.well_row, well.well_column): well for well in self.annealer_parameters.wells}
+        active = []
+        for sample in self.experiment.sample:
+            position = (sample.well_row, sample.well_column)
+            well = wells.get(position)
+            label = f"{position[0]}{position[1]}"
+            if well is None:
+                raise RuntimeError(f"No annealer mapping found for well {label}")
+            if not well.active:
+                continue
+            if not well.sensor_address:
+                raise RuntimeError(f"No sensor address for active well {label}")
+            active.append((sample, well))
+        if not active:
+            raise RuntimeError("No active experiment wells for temperature control")
+        return active
 
     def request_stop(self, reason="Temperature control stop requested"):
         self.logger.warning(reason)
@@ -125,7 +144,7 @@ class TemperatureOperator:
         last_target_temperature = {}
         last_update_time = {}
 
-        for sample in self.experiment.sample:
+        for sample, _ in self.sample_wells:
             pid_calculators[sample.id] = PIDCalculator(
                 self.result_run.pid_kp,
                 self.result_run.pid_ki,
@@ -143,7 +162,7 @@ class TemperatureOperator:
                 raise ValueError("Peltier runs require a nonnegative heater cap and a negative plate offset")
             self._precondition_plate(tolerance_c, loop_period_s)
             with self.shared_lock or nullcontext():
-                for sample in self.experiment.sample:
+                for sample, _ in self.sample_wells:
                     self.time_at_temperature[sample.id] = -1
                     last_update_time[sample.id] = datetime.now()
             self.plate_ready.set()
@@ -165,7 +184,7 @@ class TemperatureOperator:
             cycle_started = datetime.now()
             result_rows = []
             with self.shared_lock or nullcontext():
-                cycle_targets = dict(self.target_temperature)
+                cycle_targets = {sample.id: self.target_temperature[sample.id] for sample, _ in self.sample_wells}
             lowest_target_temperature = min(cycle_targets.values())
             cycle_readings = {}
 
@@ -184,24 +203,10 @@ class TemperatureOperator:
                     f"(lowest well target {lowest_target_temperature:.2f} C)."
                 )
 
-            for sample in self.experiment.sample:
+            for sample, annealer_well in self.sample_wells:
                 self._raise_if_stopped()
-
                 well_row = sample.well_row
                 well_column = sample.well_column
-
-                annealer_well = next(
-                    (
-                        well for well in self.annealer_parameters.wells
-                        if well.well_row == well_row and well.well_column == well_column
-                    ),
-                    None,
-                )
-
-                if annealer_well is None:
-                    raise RuntimeError(
-                        f"No annealer mapping found for sample {sample.id} in well {well_row}{well_column}"
-                    )
 
                 sensor_address = annealer_well.sensor_address
                 if not sensor_address:
@@ -341,7 +346,7 @@ class TemperatureOperator:
                 if any(now - timestamp >= stall_timeout for _, timestamp in cycle_readings.values()):
                     raise RuntimeError("Well temperature readings went stale during the control sweep")
                 with self.shared_lock or nullcontext():
-                    if cycle_targets == self.target_temperature:
+                    if all(self.target_temperature[sample_id] == target for sample_id, target in cycle_targets.items()):
                         all_in_band = all(
                             abs(value - cycle_targets[sample_id]) <= tolerance_c
                             for sample_id, (value, _) in cycle_readings.items()
@@ -400,11 +405,6 @@ class TemperatureOperator:
         if not self.annealer_controller.zero_all_wells():
             raise RuntimeError("Annealer did not acknowledge switching all well heaters off")
 
-        wells = {(w.well_row, w.well_column): w for w in self.annealer_parameters.wells}
-        samples = [(sample, wells[sample.well_row, sample.well_column]) for sample in self.experiment.sample]
-        if not samples or any(not well.sensor_address for _, well in samples):
-            raise RuntimeError("Peltier preconditioning requires a sensor for every experiment well")
-
         plate_target = start + self.peltier_offset
         self.peltier_controller.set_temperature(plate_target)
         self.peltier_controller.set_status("active")
@@ -416,7 +416,7 @@ class TemperatureOperator:
         while True:
             readings = []
             sweep_started = monotonic()
-            for sample, well in samples:
+            for sample, well in self.sample_wells:
                 self._raise_if_stopped()
                 value = self.annealer_controller.get_temperature_celsius(
                     sensor_address=well.sensor_address, calibration_factor=well.calibration_factor,

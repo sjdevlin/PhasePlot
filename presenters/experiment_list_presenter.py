@@ -256,6 +256,8 @@ class ExperimentListPresenter():
 
         if temperature_operator is not None:
             result_run_operator.plate_ready = temperature_operator.plate_ready
+            result_run_operator.run_samples = [sample for sample, _ in temperature_operator.sample_wells]
+            result_run_operator.result_run.number_of_samples = len(result_run_operator.run_samples)
 
         # Prepare worker threads.
         result_thread = threading.Thread(target=result_run_operator.run, daemon=False)

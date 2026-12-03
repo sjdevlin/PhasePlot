@@ -34,6 +34,7 @@ class ResultRunOperator:
         self.app_config = AppConfig()
         self.result_set = result_set
         self.experiment = experiment
+        self.run_samples = list(experiment.sample)
         self.temperature_profile = temperature_profile
         self.temperature_step = 0.0
         self.stop_event = stop_event
@@ -75,7 +76,7 @@ class ResultRunOperator:
             notes=(f"Result Set: {self.image_set.description}" if self.image_set is not None else "Temperature only"),
             start_date_time=datetime.now(),
             status="Running",
-            number_of_samples=len(self.experiment.sample),
+            number_of_samples=len(self.run_samples),
             pid_kp=kp,
             pid_ki=ki,
             pid_kd=kd,
@@ -100,7 +101,7 @@ class ResultRunOperator:
         self.current_capture_sample = None
         self.current_capture_site_number = None
 
-        for sample in self.experiment.sample:
+        for sample in self.run_samples:
             sample_target = (
                 self.temperature_profile.start_temp
                 if self.temperature_profile is not None
@@ -200,7 +201,7 @@ class ResultRunOperator:
 
     def run(self):
         try:
-            if not self.experiment.sample:
+            if not self.run_samples:
                 raise RuntimeError("Experiment has no samples")
 
             if self.image_set is not None:
@@ -219,7 +220,7 @@ class ResultRunOperator:
                     "No temperature profile attached to result set; imaging samples sequentially with assumed stable temperature."
                 )
                 self._select_manual_sites()
-                for sample in self.experiment.sample:
+                for sample in self.run_samples:
                     self._raise_if_stopped()
                     self._capture_sample(sample)
                 self.result_run.status = "Complete"
@@ -245,7 +246,7 @@ class ResultRunOperator:
                 self.logger.info(f"All wells completed the soak at {target_temp:.2f} C.")
 
                 if self.image_set is not None:
-                    for sample in self.experiment.sample:
+                    for sample in self.run_samples:
                         self._raise_if_stopped()
                         self._wait_if_paused()
                         self.logger.info(
@@ -360,7 +361,7 @@ class ResultRunOperator:
 
         self.logger.info("Starting manual site selection for this imaging run.")
         self._configure_camera_for_manual_site_selection()
-        for sample in self.experiment.sample:
+        for sample in self.run_samples:
             self._raise_if_stopped()
             self._wait_if_paused()
 
@@ -480,7 +481,7 @@ class ResultRunOperator:
                         self.actual_temperature.get(sample.id, self.assumed_temperature),
                         self.temperature_last_update.get(sample.id),
                     )
-                    for sample in self.experiment.sample
+                    for sample in self.run_samples
                 ]
 
             now = monotonic()
@@ -541,10 +542,10 @@ class ResultRunOperator:
             sleep(1)
 
     def _current_target_temperature(self):
-        if not self.experiment.sample:
+        if not self.run_samples:
             return self.assumed_temperature
 
-        sample_id = self.experiment.sample[0].id
+        sample_id = self.run_samples[0].id
         if self.shared_lock is None:
             return float(self.target_temperature.get(sample_id, self.assumed_temperature))
 
@@ -554,7 +555,7 @@ class ResultRunOperator:
     def _set_all_target_temperatures(self, target_temperature):
         target_temperature = float(target_temperature)
         if self.shared_lock is None:
-            for sample in self.experiment.sample:
+            for sample in self.run_samples:
                 self.target_temperature[sample.id] = target_temperature
                 if self.image_set is None and self.plate_ready is None:
                     self.temperature_last_update.pop(sample.id, None)
@@ -562,7 +563,7 @@ class ResultRunOperator:
             return
 
         with self.shared_lock:
-            for sample in self.experiment.sample:
+            for sample in self.run_samples:
                 self.target_temperature[sample.id] = target_temperature
                 if self.image_set is None and self.plate_ready is None:
                     self.temperature_last_update.pop(sample.id, None)
