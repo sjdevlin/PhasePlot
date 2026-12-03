@@ -43,8 +43,77 @@ class ResultRunOperator:
         if self.temperature_profile is not None:
             self.temperature_step = self._resolve_temperature_step()
 
+        self.image_set = None
+        if result_set.image_set_id is not None:
+            self.image_set = self.db.get_image_set_by_id(result_set.image_set_id)
+            if self.image_set is None:
+                raise ValueError(f"Image set {result_set.image_set_id} was not found")
+        elif temperature_profile is None:
+            raise ValueError("A temperature-only result set requires a temperature profile")
+
+        self.assumed_temperature = float(self.app_config.get("assumed_temperature_celsius", 25.0))
+        self.soak_wait_log_interval = float(self.app_config.get("soak_wait_log_interval_seconds", 60))
+        self.soak_wait_timeout_factor = float(self.app_config.get("soak_wait_timeout_factor", 3.0))
+        self.soak_wait_timeout_min_seconds = float(self.app_config.get("soak_wait_timeout_min_seconds", 900))
+        self.temperature_stall_timeout_seconds = float(
+            self.app_config.get("temperature_stall_timeout_seconds", 60)
+        )
+
+        if self.image_set is not None:
+            self._setup_imaging()
+
+        number_prev_runs_of_exp_set = self.db.get_number_result_runs_by_exp_and_set(self.experiment.id, self.result_set.id)
+
+        kp = self.app_config.get("kp")
+        ki = self.app_config.get("ki")
+        kd = self.app_config.get("kd")
+
+        self.result_run_id = self.db.add_result_run(ResultRun(
+            experiment_id=self.experiment.id,
+            result_set_id=self.result_set.id,
+            description=(f"{self.experiment.description}: Result Run: {number_prev_runs_of_exp_set + 1}"),
+            notes=(f"Result Set: {self.image_set.description}" if self.image_set is not None else "Temperature only"),
+            start_date_time=datetime.now(),
+            status="Running",
+            number_of_samples=len(self.experiment.sample),
+            pid_kp=kp,
+            pid_ki=ki,
+            pid_kd=kd,
+        ))
+
+        self.time_at_temperature = {}
+        self.actual_temperature = {}
+        self.target_temperature = {}
+        self.temperature_last_update = {}
+        self.shared_lock = None
+        self.plate_ready = None
+
+        self.result_run = self.db.get_result_run_by_id(self.result_run_id)
+        self.focus_position = None
+        self.sample_focus_positions = {}
+        self.manual_pause_event = Event()
+        self.manual_pause_active = False
+        self.autofocus_pause_active = False
+        self.site_offsets = self._build_site_offsets() if self.image_set is not None else []
+        self.manual_sites_calibrated = False
+        self.sample_site_positions = {}
+        self.current_capture_sample = None
+        self.current_capture_site_number = None
+
+        for sample in self.experiment.sample:
+            sample_target = (
+                self.temperature_profile.start_temp
+                if self.temperature_profile is not None
+                else self.assumed_temperature
+            )
+            self.time_at_temperature[sample.id] = 0
+            self.target_temperature[sample.id] = sample_target
+            self.actual_temperature[sample.id] = sample_target
+            if self.image_set is not None:
+                self.temperature_last_update[sample.id] = monotonic()
+
+    def _setup_imaging(self):
         self.plate = self.db.get_plate_by_id(self.experiment.plate_id)
-        self.image_set = self.db.get_image_set_by_id(self.result_set.image_set_id)
         self.converter = Movie2Tiff(
             compression=self.app_config.get("movie2tiff_compression", "tiff_lzw"),
             downsample=bool(self.app_config.get("movie2tiff_downsample", True)),
@@ -54,7 +123,6 @@ class ResultRunOperator:
             crop_factor_y=float(self.app_config.get("image_crop_factor_y", 1.0)),
         )
 
-        self.assumed_temperature = float(self.app_config.get("assumed_temperature_celsius", 25.0))
         self.number_of_sites = self.image_set.number_of_sites or 1
         self.stack_size = self.image_set.stack_size or 1
         self.stack_step_size = self.image_set.stack_step_size or 0
@@ -69,13 +137,6 @@ class ResultRunOperator:
             self.app_config.get("temperature_autofocus_adjustment_per_degree", 20)
         )
         self.autofocus_recovery_max_attempts = max(1, int(self.app_config.get("autofocus_recovery_max_attempts", 20)))
-        self.soak_wait_log_interval = float(self.app_config.get("soak_wait_log_interval_seconds", 60))
-        self.soak_wait_timeout_factor = float(self.app_config.get("soak_wait_timeout_factor", 3.0))
-        self.soak_wait_timeout_min_seconds = float(self.app_config.get("soak_wait_timeout_min_seconds", 900))
-        self.temperature_stall_timeout_seconds = float(
-            self.app_config.get("temperature_stall_timeout_seconds", 60)
-        )
-
         camera_type = self.app_config.get("camera_type", "default_camera")
         self.camera_controller = CameraControllerFactory.create_camera_controller(camera_type)
         self.stage_controller = StageControllerFactory.create_stage_controller()
@@ -122,55 +183,6 @@ class ResultRunOperator:
         if not self._ensure_output_dirs():
             raise RuntimeError("Output directories not writable; aborting result run setup")
 
-        number_prev_runs_of_exp_set = self.db.get_number_result_runs_by_exp_and_set(self.experiment.id, self.result_set.id)
-
-        kp = self.app_config.get("kp")
-        ki = self.app_config.get("ki")
-        kd = self.app_config.get("kd")
-
-        self.result_run_id = self.db.add_result_run(ResultRun(
-            experiment_id=self.experiment.id,
-            result_set_id=self.result_set.id,
-            description=(f"{self.experiment.description}: Result Run: {number_prev_runs_of_exp_set + 1}"),
-            notes=(f"Result Set: {self.image_set.description}"),
-            start_date_time=datetime.now(),
-            status="Running",
-            number_of_samples=len(self.experiment.sample),
-            pid_kp=kp,
-            pid_ki=ki,
-            pid_kd=kd,
-        ))
-
-        self.time_at_temperature = {}
-        self.actual_temperature = {}
-        self.target_temperature = {}
-        self.temperature_last_update = {}
-        self.shared_lock = None
-        self.plate_ready = None
-
-        self.result_run = self.db.get_result_run_by_id(self.result_run_id)
-        self.focus_position = None
-        self.sample_focus_positions = {}
-        self.manual_pause_event = Event()
-        self.manual_pause_active = False
-        self.autofocus_pause_active = False
-        self.site_offsets = self._build_site_offsets()
-        self.manual_sites_calibrated = False
-        self.sample_site_positions = {}
-        self.current_capture_sample = None
-        self.current_capture_site_number = None
-
-        for sample in self.experiment.sample:
-            sample_target = (
-                self.temperature_profile.start_temp
-                if self.temperature_profile is not None
-                else self.assumed_temperature
-            )
-            self.time_at_temperature[sample.id] = 0
-            self.target_temperature[sample.id] = sample_target
-            self.actual_temperature[sample.id] = sample_target
-            self.temperature_last_update[sample.id] = monotonic()
-
     def request_stop(self, reason="Run stop requested"):
         self.logger.warning(reason)
         if self.stop_event is not None:
@@ -189,17 +201,18 @@ class ResultRunOperator:
     def run(self):
         try:
             if not self.experiment.sample:
-                raise RuntimeError("Experiment has no samples to image")
+                raise RuntimeError("Experiment has no samples")
 
-            self.logger.info("Camera trigger enabled")
-            self.camera_controller.set_trigger()
+            if self.image_set is not None:
+                self.logger.info("Camera trigger enabled")
+                self.camera_controller.set_trigger()
 
-            self.focus_position = self.focus_controller.get_z()
-            if self.use_autofocus:
-                self.logger.info("Autofocus mode enabled for this run.")
-            else:
-                self.focus_controller.autofocus(False)
-                self.focus_controller.move_z(self.focus_position - self.focus_clearance)
+                self.focus_position = self.focus_controller.get_z()
+                if self.use_autofocus:
+                    self.logger.info("Autofocus mode enabled for this run.")
+                else:
+                    self.focus_controller.autofocus(False)
+                    self.focus_controller.move_z(self.focus_position - self.focus_clearance)
 
             if self.temperature_profile is None:
                 self.logger.info(
@@ -225,22 +238,20 @@ class ResultRunOperator:
                     continue
 
                 target_temp = self._current_target_temperature()
-                self._select_manual_sites()
-                self.logger.info(
-                    f"Waiting for all wells to soak at shared target {target_temp:.2f} C before imaging."
-                )
+                if self.image_set is not None:
+                    self._select_manual_sites()
+                self.logger.info(f"Waiting for all wells to soak at {target_temp:.2f} C.")
                 self._wait_for_all_samples_soak()
-                self.logger.info(
-                    f"All wells reached soak time at shared target {target_temp:.2f} C. Imaging all samples."
-                )
+                self.logger.info(f"All wells completed the soak at {target_temp:.2f} C.")
 
-                for sample in self.experiment.sample:
-                    self._raise_if_stopped()
-                    self._wait_if_paused()
-                    self.logger.info(
-                        f"Imaging sample {sample.id} at shared target {target_temp:.2f} C."
-                    )
-                    self._capture_sample(sample)
+                if self.image_set is not None:
+                    for sample in self.experiment.sample:
+                        self._raise_if_stopped()
+                        self._wait_if_paused()
+                        self.logger.info(
+                            f"Imaging sample {sample.id} at shared target {target_temp:.2f} C."
+                        )
+                        self._capture_sample(sample)
 
                 if self._is_final_temperature(target_temp):
                     self.result_run.status = "Complete"
@@ -248,43 +259,43 @@ class ResultRunOperator:
                     next_target = self._next_target_temperature(target_temp)
                     self._set_all_target_temperatures(next_target)
                     self.logger.info(
-                        f"Completed imaging all samples at {target_temp:.2f} C. "
                         f"Advancing all wells to shared target {next_target:.2f} C."
                     )
 
         except RunStopped:
             if self.result_run.status in {"Running", "Paused"}:
                 self.result_run.status = "Aborted"
-            self.logger.warning("Imaging run stopped.")
+            self.logger.warning("Result run stopped.")
 
         except Exception as exc:
             self.result_run.status = "Failed"
-            self.logger.error(f"Imaging run failed: {exc}")
-            self._notify_error("imaging", exc)
+            self.logger.error(f"Result run failed: {exc}")
+            self._notify_error("imaging" if self.image_set is not None else "temperature", exc)
 
         finally:
             self.result_run.finish_date_time = datetime.now()
             try:
                 self.db.update_result_run(self.result_run)
             except Exception as exc:
-                self.logger.error(f"Failed to persist imaging run status: {exc}")
+                self.logger.error(f"Failed to persist result run status: {exc}")
 
-            try:
-                self.illumination_controller.illumination_enable(0x00, hex_mode=True)
-            except Exception as exc:
-                self.logger.error(f"Failed to switch off illumination: {exc}")
+            if self.image_set is not None:
+                try:
+                    self.illumination_controller.illumination_enable(0x00, hex_mode=True)
+                except Exception as exc:
+                    self.logger.error(f"Failed to switch off illumination: {exc}")
 
-            try:
-                self.focus_controller.autofocus(False)
-            except Exception as exc:
-                self.logger.error(f"Failed to disable autofocus: {exc}")
+                try:
+                    self.focus_controller.autofocus(False)
+                except Exception as exc:
+                    self.logger.error(f"Failed to disable autofocus: {exc}")
 
-            try:
-                self.camera_controller.stop_recording()
-            except Exception:
-                pass
+                try:
+                    self.camera_controller.stop_recording()
+                except Exception:
+                    pass
 
-            self.logger.info(f"Imaging thread exited with status: {self.result_run.status}")
+            self.logger.info(f"Result run thread exited with status: {self.result_run.status}")
 
     def _wait_for_soak(self, sample_id):
         if self.shared_lock is None:
@@ -446,6 +457,8 @@ class ResultRunOperator:
         if self.shared_lock is None:
             return
 
+        require_fresh_readings = self.plate_ready is not None or self.image_set is None
+        tolerance = float(self.app_config.get("temperature_target_tolerance", 0.2))
         soak_target_seconds = float(self.temperature_profile.soak_time_seconds)
         wait_started = monotonic()
         wait_timeout = max(
@@ -473,10 +486,11 @@ class ResultRunOperator:
             now = monotonic()
             if sample_states and all(
                 time_at_temp >= soak_target_seconds
-                and (self.plate_ready is None or (
+                and (not require_fresh_readings or (
                     updated is not None and now - updated < self.temperature_stall_timeout_seconds
                 ))
-                for _, time_at_temp, _, _, updated in sample_states
+                and (self.image_set is not None or abs(actual - target) <= tolerance)
+                for _, time_at_temp, target, actual, updated in sample_states
             ):
                 return
 
@@ -485,9 +499,12 @@ class ResultRunOperator:
 
             stalled_samples = []
             for sample_id, current_time_at_temp, _, _, last_temp_update in sample_states:
-                if last_temp_update is None or (self.plate_ready is None and current_time_at_temp >= soak_target_seconds):
+                if not require_fresh_readings and (
+                    last_temp_update is None or current_time_at_temp >= soak_target_seconds
+                ):
                     continue
-                stalled_for = max(0.0, monotonic() - float(last_temp_update))
+                last_update = wait_started if last_temp_update is None else last_temp_update
+                stalled_for = max(0.0, now - last_update)
                 if stalled_for >= self.temperature_stall_timeout_seconds:
                     stalled_samples.append((sample_id, stalled_for, current_time_at_temp))
 
@@ -539,12 +556,16 @@ class ResultRunOperator:
         if self.shared_lock is None:
             for sample in self.experiment.sample:
                 self.target_temperature[sample.id] = target_temperature
+                if self.image_set is None and self.plate_ready is None:
+                    self.temperature_last_update.pop(sample.id, None)
                 self.time_at_temperature[sample.id] = -1 if self.plate_ready is not None else 0
             return
 
         with self.shared_lock:
             for sample in self.experiment.sample:
                 self.target_temperature[sample.id] = target_temperature
+                if self.image_set is None and self.plate_ready is None:
+                    self.temperature_last_update.pop(sample.id, None)
                 self.time_at_temperature[sample.id] = -1 if self.plate_ready is not None else 0
 
     def _is_final_temperature(self, target_temperature):

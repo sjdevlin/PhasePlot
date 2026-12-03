@@ -84,10 +84,10 @@ class ExperimentListPresenter():
             data.append((
                 rss.id,
                 rss.description,
-                image_set.lens,
+                image_set.lens if image_set is not None else "No imaging",
                 temp_range,
                 temp_step,
-                image_set.stack_size
+                image_set.stack_size if image_set is not None else "—"
             ))
 
         self.view.show_result_sets(data)
@@ -142,11 +142,21 @@ class ExperimentListPresenter():
             return
 
         temperature_profile = self.db.get_temperature_profile_by_id(result_set.temperature_profile_id)
-        image_set = self.db.get_image_set_by_id(result_set.image_set_id) if result_set else None
+        image_set = (
+            self.db.get_image_set_by_id(result_set.image_set_id)
+            if result_set.image_set_id is not None else None
+        )
+        if result_set.image_set_id is not None and image_set is None:
+            messagebox.showerror("Run Error", "The selected result set references a missing image set.")
+            return
+        if image_set is None and temperature_profile is None:
+            messagebox.showerror("Run Error", "A temperature-only result set requires a temperature profile.")
+            return
         use_autofocus = bool(getattr(image_set, "autofocus", False))
 
         # Show user prompts on main thread before starting worker threads
-        messagebox.showinfo("Important", "Have you reset the X and Y co-ords to the origin?")  
+        if image_set is not None:
+            messagebox.showinfo("Important", "Have you reset the X and Y co-ords to the origin?")
         if use_autofocus:
             messagebox.showinfo(
                 "Focus Check",
