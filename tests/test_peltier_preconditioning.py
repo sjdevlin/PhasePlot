@@ -48,15 +48,23 @@ class PeltierPreconditioningTests(unittest.TestCase):
             action()
 
     def test_qualification_restarts_after_well_warms(self):
-        self.simulate([16, 15, 15.1, 15, 14.9, 15], lambda: self.op._precondition_plate(.2, 1))
+        self.simulate([16, 15, 15.1, 15, 14.9, 15], lambda: self.op._precondition_plate(1))
         self.assertEqual(self.clock, 5)
         self.assertEqual(self.op.annealer_controller.get_temperature_celsius.call_count, 6)
         self.op.peltier_controller.set_temperature.assert_called_once_with(13.5)
         self.op.annealer_controller.zero_all_wells.assert_called_once()
         self.op.annealer_controller.apply_heat.assert_not_called()
 
-    def test_warm_well_after_settling_fails_and_shuts_down(self):
-        self.simulate([16, 15.3], self.op.run)
+    def test_warm_well_can_keep_cooling_after_settling(self):
+        self.simulate([16, 15.3, 15.2, 15, 14.9, 15], lambda: self.op._precondition_plate(1))
+        self.assertEqual(self.clock, 5)
+        self.op.annealer_controller.apply_heat.assert_not_called()
+
+    def test_warm_well_fails_at_timeout_and_shuts_down(self):
+        self.op.app_config["Peltier_initial_timeout_minutes"] = 4 / 60
+        self.simulate([16] * 5, self.op.run)
+        self.assertEqual(self.clock, 4)
+        self.assertIn("Hottest well A1: 16.00 C", str(self.op.error_callback.call_args.args[1]))
         self.assertEqual(self.op.result_run.status, "Failed")
         self.assertTrue(self.op.stop_event.is_set())
         self.assertFalse(self.op.plate_ready.is_set())

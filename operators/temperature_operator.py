@@ -160,7 +160,7 @@ class TemperatureOperator:
             max_intensity = min(max_intensity, int(self.app_config.get("Peltier_max_heat_intensity", max_intensity)))
             if max_intensity < 0 or not math.isfinite(self.peltier_offset) or self.peltier_offset >= 0:
                 raise ValueError("Peltier runs require a nonnegative heater cap and a negative plate offset")
-            self._precondition_plate(tolerance_c, loop_period_s)
+            self._precondition_plate(loop_period_s)
             with self.shared_lock or nullcontext():
                 for sample, _ in self.sample_wells:
                     self.time_at_temperature[sample.id] = -1
@@ -392,7 +392,7 @@ class TemperatureOperator:
         if temperature > limit:
             raise RuntimeError(f"Well {well} over-temperature: {temperature:.2f} C (limit {limit:.2f} C)")
 
-    def _precondition_plate(self, tolerance, loop_period):
+    def _precondition_plate(self, loop_period):
         start = float(self.temperature_profile.start_temp)
         soak = 60 * float(self.app_config.get("Peltier_initial_soak_minutes", 5))
         settle = 60 * float(self.app_config.get("Peltier_initial_settle_minutes", soak / 60))
@@ -431,11 +431,13 @@ class TemperatureOperator:
                 raise RuntimeError("Well temperatures went stale during Peltier preconditioning")
             previous_sweep = now
             if now - started >= timeout:
-                raise RuntimeError("Peltier preconditioning timed out")
+                hottest_well, hottest_temp = max(readings, key=lambda reading: reading[1])
+                raise RuntimeError(
+                    f"Peltier preconditioning timed out after {timeout / 60:g} minutes "
+                    f"before completing the soak at or below {start:.2f} C. "
+                    f"Hottest well {hottest_well}: {hottest_temp:.2f} C."
+                )
             if now - started >= settle:
-                for label, value in readings:
-                    if value > start + tolerance:
-                        raise RuntimeError(f"Well {label} too warm after Peltier settling: {value:.2f} C")
                 if all(value <= start for _, value in readings):
                     if qualified_since is None:
                         qualified_since = now
