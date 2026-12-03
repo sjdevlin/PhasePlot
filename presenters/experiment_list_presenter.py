@@ -244,6 +244,9 @@ class ExperimentListPresenter():
                 messagebox.showerror("Run Error", f"Temperature controller setup failed:\n{exc}")
                 return
 
+        if temperature_operator is not None:
+            result_run_operator.plate_ready = temperature_operator.plate_ready
+
         # Prepare worker threads.
         result_thread = threading.Thread(target=result_run_operator.run, daemon=False)
         temperature_thread = None

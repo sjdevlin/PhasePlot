@@ -10,6 +10,8 @@ from PIL import Image as PILImage
 from hardware import *
 from models import Experiment, Sample, ImageSet, ResultRun, Image
 from services import Logger, AppConfig, Movie2Tiff
+from models.results import StackQualityAttempt
+from services.stack_quality import assess_stack
 
 
 class RunStopped(Exception):
@@ -109,6 +111,9 @@ class ResultRunOperator:
             self.illumination_controller.illumination_setup(channel["number"], channel["intensity"])
 
         self.imaging_exposure_time = self.app_config.get("exposure_time", 200000)
+        self.imaging_gain = float(self.app_config.get("camera_gain", 0.0))
+        self._well_quality_settings = {}
+        self._site_quality_offsets = {}
         self.manual_site_exposure_time = 150000
         self.camera_controller.set_exposure_time(self.imaging_exposure_time)
         self.movie_path = self.app_config.get("movie_file_directory", "./")
@@ -141,6 +146,7 @@ class ResultRunOperator:
         self.target_temperature = {}
         self.temperature_last_update = {}
         self.shared_lock = None
+        self.plate_ready = None
 
         self.result_run = self.db.get_result_run_by_id(self.result_run_id)
         self.focus_position = None
@@ -205,6 +211,11 @@ class ResultRunOperator:
                     self._capture_sample(sample)
                 self.result_run.status = "Complete"
                 return
+
+            while self.plate_ready is not None and not self.plate_ready.wait(timeout=0.2):
+                self._raise_if_stopped()
+                if self.result_run.status not in {"Running", "Paused"}:
+                    return
 
             while self.result_run.status in {"Running", "Paused"}:
                 self._raise_if_stopped()
@@ -385,6 +396,7 @@ class ResultRunOperator:
 
     def _configure_camera_for_imaging(self):
         self.camera_controller.set_exposure_time(self.imaging_exposure_time)
+        self.camera_controller.set_gain(self.imaging_gain)
         self.camera_controller.set_trigger()
         self.logger.info(
             f"Camera configured for imaging: trigger on, exposure {self.imaging_exposure_time}."
@@ -458,7 +470,14 @@ class ResultRunOperator:
                     for sample in self.experiment.sample
                 ]
 
-            if all(time_at_temp >= soak_target_seconds for _, time_at_temp, _, _, _ in sample_states):
+            now = monotonic()
+            if sample_states and all(
+                time_at_temp >= soak_target_seconds
+                and (self.plate_ready is None or (
+                    updated is not None and now - updated < self.temperature_stall_timeout_seconds
+                ))
+                for _, time_at_temp, _, _, updated in sample_states
+            ):
                 return
 
             elapsed = monotonic() - wait_started
@@ -466,7 +485,7 @@ class ResultRunOperator:
 
             stalled_samples = []
             for sample_id, current_time_at_temp, _, _, last_temp_update in sample_states:
-                if current_time_at_temp >= soak_target_seconds or last_temp_update is None:
+                if last_temp_update is None or (self.plate_ready is None and current_time_at_temp >= soak_target_seconds):
                     continue
                 stalled_for = max(0.0, monotonic() - float(last_temp_update))
                 if stalled_for >= self.temperature_stall_timeout_seconds:
@@ -520,13 +539,13 @@ class ResultRunOperator:
         if self.shared_lock is None:
             for sample in self.experiment.sample:
                 self.target_temperature[sample.id] = target_temperature
-                self.time_at_temperature[sample.id] = 0
+                self.time_at_temperature[sample.id] = -1 if self.plate_ready is not None else 0
             return
 
         with self.shared_lock:
             for sample in self.experiment.sample:
                 self.target_temperature[sample.id] = target_temperature
-                self.time_at_temperature[sample.id] = 0
+                self.time_at_temperature[sample.id] = -1 if self.plate_ready is not None else 0
 
     def _is_final_temperature(self, target_temperature):
         if self.temperature_profile is None:
@@ -631,7 +650,13 @@ class ResultRunOperator:
             self._reacquire_focus_after_stage_move(sample, site_number)
 
     def _take_stack(self, sample, site_number):
+        self._load_quality_settings(sample)
+        settings = self._well_quality_settings[sample.id]
+        self.imaging_exposure_time = settings["exposure"]
+        self.imaging_gain = settings["gain"]
         self._configure_camera_for_imaging()
+        self._stack_base_z = float(self.focus_controller.get_z())
+        self._stack_capture_frames = []
         self.logger.info(
             f"Taking image stack for sample {sample.id} at well ({sample.well_row}, {sample.well_column}), site {site_number}"
         )
@@ -643,16 +668,119 @@ class ResultRunOperator:
                 f"Applied first image offset of {self.first_image_offset:.2f} um after autofocus; "
                 f"z={first_image_z:.2f}."
             )
+        correction = self._site_quality_offsets.get((sample.id, site_number), 0.0)
+        if correction:
+            self.focus_controller.move_z(float(self.focus_controller.get_z()) + correction, speed="normal")
         self.camera_controller.start_recording()
-        for _ in range(self.stack_size):
+        try:
+            for _ in range(self.stack_size):
+                self._raise_if_stopped()
+                self._wait_if_paused()
+                new_z = self.focus_controller.get_z() + self.stack_step_size
+                self.focus_controller.move_z(new_z, speed="normal")
+                for channel in self.active_channels:
+                    self.illumination_controller.illumination_enable(channel["bitmask"], hex_mode=True)
+                    self.camera_controller.capture_image()
+                    temp, elapsed = self._read_sample_runtime(sample.id)
+                    self._stack_capture_frames.append(dict(
+                        z_um=float(self.focus_controller.get_z()),
+                        timestamp=datetime.now().isoformat(), temperature=temp,
+                        time_at_temperature=elapsed, channel=channel["number"],
+                        exposure_time_us=self.imaging_exposure_time, gain_db=self.imaging_gain,
+                    ))
+        finally:
+            self.camera_controller.stop_recording()
+
+    def _load_quality_settings(self, sample):
+        if sample.id in self._well_quality_settings:
+            return
+        self._well_quality_settings[sample.id] = dict(
+            exposure=float(self.app_config.get("exposure_time", 200000)),
+            gain=float(self.app_config.get("camera_gain", 0.0)),
+        )
+        for attempt in self.db.get_stack_quality_attempts(self.result_run.id, sample.id):
+            details = json.loads(attempt.details_json)
+            self._well_quality_settings[sample.id] = details["next_settings"]
+            self._site_quality_offsets[(sample.id, attempt.site_number)] = details["next_offset_um"]
+        settings = self._well_quality_settings[sample.id]
+        if bool(self.app_config.get("stack_quality_enabled", True)):
+            minimum = float(self.app_config.get("minimum_exposure_time", 100))
+            maximum = float(self.app_config.get("maxmimum_exposure_time", settings["exposure"]))
+            if not 0 < minimum <= settings["exposure"] <= maximum or not math.isfinite(maximum):
+                raise ValueError("Initial exposure must be within the configured exposure limits")
+
+    def _check_stack_quality(self, movie_filename, image_stub, sample, site_number):
+        """Inspect without writing PNGs; recapture with bounded corrections."""
+        channels = len(self.active_channels)
+        expected = int(self.stack_size) * channels
+        retries = max(0, int(self.app_config.get("stack_quality_max_retries", 4)))
+        base_z = self._stack_base_z
+        original_movie = Path(movie_filename)
+        key = (sample.id, site_number)
+        default_limit = abs(float(self.stack_step_size)) * max(1, self.stack_size - 1)
+        configured_limit = self.app_config.get("stack_focus_max_correction_um")
+        offset_limit = default_limit if configured_limit is None else float(configured_limit)
+        if offset_limit < 0 or not math.isfinite(offset_limit):
+            raise ValueError("stack_focus_max_correction_um must be finite and nonnegative")
+        for attempt_number in range(retries + 1):
             self._raise_if_stopped()
             self._wait_if_paused()
-            new_z = self.focus_controller.get_z() + self.stack_step_size
-            self.focus_controller.move_z(new_z, speed="normal")
-            for channel in self.active_channels:
-                self.illumination_controller.illumination_enable(channel["bitmask"], hex_mode=True)
-                self.camera_controller.capture_image()
-        self.camera_controller.stop_recording()
+            files, _ = self.converter.convert(
+                movie_name=movie_filename, file_stub=image_stub, save_images=False,
+                intensity_max=self.app_config.get("camera_intensity_max"),
+            )
+            metrics = self.converter.frame_metrics
+            if len(metrics) == expected + 1:
+                metrics = metrics[1:]
+                files = files[1:]
+            if len(metrics) != expected:
+                # Existing mismatch handling quarantines the final conversion.
+                return movie_filename
+            for metric, capture, filename in zip(metrics, self._stack_capture_frames, files):
+                metric.update(capture)
+            settings = dict(self._well_quality_settings[sample.id])
+            decision = assess_stack(metrics, channels, settings["exposure"], settings["gain"],
+                                    float(self.stack_step_size), self.app_config)
+            offset = self._site_quality_offsets.get(key, 0.0)
+            next_offset = offset + decision["shift"]
+            retry = decision["action"] != "none" and attempt_number < retries
+            if abs(next_offset) > offset_limit:
+                retry = False
+                decision["reason"] = "focus_correction_limit"
+            if retry:
+                next_settings = dict(exposure=decision["exposure"], gain=decision["gain"])
+            else:
+                next_settings = settings
+                next_offset = offset
+            for metric, filename in zip(metrics, files):
+                metric["file_path"] = None if retry else str(filename)
+            details = dict(
+                movie_filename=str(movie_filename), attempt=attempt_number,
+                final_attempt=not retry, decision=decision, frames=metrics,
+                settings=settings, offset_um=offset, next_settings=next_settings,
+                next_offset_um=next_offset,
+            )
+            self.db.add_stack_quality_attempt(StackQualityAttempt(
+                result_run_id=self.result_run.id, sample_id=sample.id, site_number=site_number,
+                timestamp=datetime.now(), details_json=json.dumps(details),
+            ))
+            self.logger.info(f"Stack quality sample {sample.id}, site {site_number}, "
+                             f"attempt {attempt_number}: {decision['reason']}; retry={retry}")
+            if not retry:
+                if not decision["accepted"]:
+                    self.logger.warning("Saving final stack with failed/uncertain quality flag: "
+                                        f"{decision['reason']}")
+                return movie_filename
+            self._well_quality_settings[sample.id] = next_settings
+            self._site_quality_offsets[key] = next_offset
+            self.focus_controller.move_z(base_z, speed="normal")
+            retry_stub = original_movie.with_suffix("").with_name(
+                f"{original_movie.stem}_quality_{attempt_number + 1}"
+            )
+            self.camera_controller.set_filename(str(retry_stub))
+            self._take_stack(sample, site_number)
+            movie_filename = str(retry_stub) + original_movie.suffix
+        return movie_filename
 
     def _readjust_focus(self, stored_z_height=None):
         if stored_z_height is not None:
@@ -666,6 +794,8 @@ class ResultRunOperator:
 
     def _process_stack(self, movie_filename, image_stub, sample, site_number):
         self.logger.info(f"Processing image stack {movie_filename} at site number {site_number} for sample {sample.id}")
+        if bool(self.app_config.get("stack_quality_enabled", True)):
+            movie_filename = self._check_stack_quality(movie_filename, image_stub, sample, site_number)
         filenames, focus_scores = self.converter.convert(movie_name=movie_filename, file_stub=image_stub)
         channel_count = max(1, len(self.active_channels))
         expected_frame_count = int(self.stack_size) * int(channel_count)
@@ -708,6 +838,7 @@ class ResultRunOperator:
             dimension_x, dimension_y = self._resolve_saved_image_dimensions(Path(str(file)))
 
             sample_temp, sample_time = self._read_sample_runtime(sample.id)
+            capture = self._stack_capture_frames[idx] if idx < len(self._stack_capture_frames) else {}
             channel = self.active_channels[idx % channel_count]
             z_stack_number = idx // channel_count
 
@@ -720,9 +851,9 @@ class ResultRunOperator:
                 dimension_x=dimension_x,
                 dimension_y=dimension_y,
                 file_path=file_path,
-                timestamp=datetime.now(),
-                temperature=sample_temp,
-                time_at_temperature=sample_time,
+                timestamp=datetime.fromisoformat(capture["timestamp"]) if capture else datetime.now(),
+                temperature=capture.get("temperature", sample_temp),
+                time_at_temperature=capture.get("time_at_temperature", sample_time),
                 focus_score=score,
                 average_droplet_size=0.0,
                 standard_deviation_droplet_size=0.0,

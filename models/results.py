@@ -67,3 +67,14 @@ class ResultRunData(Base):
     target_temperature = Column(Float)
     actual_temperature = Column(Float)
     heat_applied = Column(Integer)
+
+
+class StackQualityAttempt(Base):
+    """Append-only acquisition audit, including per-frame metrics and run settings."""
+    __tablename__ = "StackQualityAttempt"
+    id = Column(Integer, primary_key=True)
+    result_run_id = Column(Integer, ForeignKey("ResultRun.id"), nullable=False)
+    sample_id = Column(Integer, ForeignKey("Sample.id"), nullable=False)
+    site_number = Column(Integer, nullable=False)
+    timestamp = Column(DateTime, nullable=False)
+    details_json = Column(String, nullable=False)

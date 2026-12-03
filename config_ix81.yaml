@@ -109,3 +109,19 @@ calibration_heating_time: 30.0 # rem to change this
 kp: 300.0
 ki: 15
 kd: 0
+
+# Stack quality control (exposure times in microseconds; gain in dB).
+stack_quality_enabled: true
+maxmimum_exposure_time: 1000000
+minimum_exposure_time: 100
+camera_gain: 0.0
+# null uses movie pixel format: 255 (Mono8), 4095 (Mono12Packed), 65535 (Mono16).
+# Override if Mono16 contains unscaled lower-bit-depth sensor data.
+camera_intensity_max: null
+stack_intensity_target: 0.75
+# Reduce exposure if >=0.1% of pixels are at maximum in any frame.
+stack_saturation_fraction: 0.001
+stack_quality_max_retries: 4
+stack_focus_prominence: 0.10
+# null uses one complete stack span; bounds the total run-specific z correction.
+stack_focus_max_correction_um: null

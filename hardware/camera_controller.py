@@ -16,6 +16,11 @@ class BaseCamera(ABC):
         pass
 
     @abstractmethod
+    def set_gain(self, gain):
+        """Set manual camera gain in dB (0 to 29.9)."""
+        pass
+
+    @abstractmethod
     def capture_image(self):
         """Takes an image and returns the image data"""
         pass
@@ -47,6 +52,9 @@ class IdsCameraAdapter(BaseCamera):
 
     def set_exposure_time(self, exposure_time):
         self._camera.set_exposure_time(exposure_time)
+
+    def set_gain(self, gain):
+        self._camera.set_gain(gain)
 
     def capture_image(self):
         return self._camera.capture_image()
@@ -128,6 +136,7 @@ class FlirCameraAdapter(BaseCamera):
     def set_exposure_time(self, exposure_time):
         command = f"<camera name=\"{self.camera_name}\">"
         command += "<genicam>"
+        command += '<enumeration feature="ExposureAuto">Off</enumeration>'
         command += f"<float feature=\"ExposureTime\">{exposure_time}</float>"
         command += "</genicam>"
         command += "</camera>"
@@ -147,7 +156,13 @@ class FlirCameraAdapter(BaseCamera):
         pass
 
     def set_gain(self, gain):
-        pass
+        gain = float(gain)
+        if not 0 <= gain <= 29.9:
+            raise ValueError("Gain must be between 0 and 29.9 dB")
+        command = f'<camera name="{self.camera_name}"><genicam>'
+        command += '<enumeration feature="GainAuto">Off</enumeration>'
+        command += f'<float feature="Gain">{gain}</float></genicam></camera>'
+        self.temika_comms.send_command(command)
 
     def capture_image(self):        
         command = f"<camera name=\"{self.camera_name}\">"

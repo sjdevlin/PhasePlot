@@ -1,13 +1,24 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, joinedload
 from models import *
-from models.results import ResultRun
+from models.results import ResultRun, StackQualityAttempt
 
 class DatabaseService:
     def __init__(self, db_url):
         self.engine = create_engine(db_url)
         self.Session = sessionmaker(bind=self.engine)
         Base.metadata.create_all(self.engine)
+
+    def add_stack_quality_attempt(self, attempt):
+        with self.Session() as session:
+            session.add(attempt)
+            session.commit()
+
+    def get_stack_quality_attempts(self, run_id, sample_id):
+        with self.Session() as session:
+            return session.query(StackQualityAttempt).filter_by(
+                result_run_id=run_id, sample_id=sample_id
+            ).order_by(StackQualityAttempt.id).all()
 
 ##Temperature Profile
 

@@ -76,6 +76,15 @@ Peltier_Kp: 700
 Peltier_Ki: 5
 Peltier_Max_Duty_Cycle: 0.33
 Peltier_offset: -1.5
+Peltier_initial_settle_minutes: 5
+Peltier_initial_soak_minutes: 5
+Peltier_initial_timeout_minutes: 30
+# Well heater intensity cap while the plate is active (normal cap is 200).
+Peltier_max_heat_intensity: 150
+# Software shutdown threshold above the current well target during the ramp.
+Peltier_overtemperature_margin_c: 3.0
+# Optional absolute well cutoff, in C, based on the installed hardware.
+Peltier_max_well_temperature_c: null
 
 
 # Roboflow settings
@@ -126,3 +135,19 @@ temperature_poll_interval_seconds: 1.0
 kp: 100.0
 ki: 5
 kd: 0
+
+# Stack quality control (exposure times in microseconds; gain in dB).
+stack_quality_enabled: true
+maxmimum_exposure_time: 1000000
+minimum_exposure_time: 100
+camera_gain: 0.0
+# null uses movie pixel format: 255 (Mono8), 4095 (Mono12Packed), 65535 (Mono16).
+# Override if Mono16 contains unscaled lower-bit-depth sensor data.
+camera_intensity_max: null
+stack_intensity_target: 0.75
+# Reduce exposure if >=0.1% of pixels are at maximum in any frame.
+stack_saturation_fraction: 0.001
+stack_quality_max_retries: 4
+stack_focus_prominence: 0.10
+# null uses one complete stack span; bounds the total run-specific z correction.
+stack_focus_max_correction_um: null

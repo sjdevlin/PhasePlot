@@ -113,6 +113,17 @@ class IDSCamera:
             )
         exposure_time.SetValue(requested)
 
+    def set_gain(self, gain: float) -> None:
+        self._require_connection()
+        gain = float(gain)
+        node = self._node_map.FindNode("Gain")
+        minimum = max(0.0, float(node.Minimum()))
+        maximum = min(29.9, float(node.Maximum()))
+        if not minimum <= gain <= maximum:
+            raise ValueError(f"Gain must be between {minimum:g} and {maximum:g} dB")
+        self._node_map.FindNode("GainAuto").SetCurrentEntry("Off")
+        node.SetValue(gain)
+
     def capture_image(
         self, timeout_ms: int = 5000, output_path: str | Path | None = None
     ) -> dict[str, object]:

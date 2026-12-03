@@ -14,9 +14,9 @@ Process **all** frames and return filenames + focus scores.
 
         Returns
         -------
-        (list[Path], list[float], list[float])
+        (list[Path], list[float])
             *Absolute* paths of written image files, their corresponding focus
-            scores, and highest pixel values (same order).
+            scores. Per-frame intensity metrics are available in frame_metrics.
         sion extracts **every frame** from a proprietary *TemI* movie, saves
 each frame to an individual TIFF, and returns the filename list **plus a per-
 frame focus score**.  Filenames are based on a *stub* that you supply (or the
@@ -167,7 +167,10 @@ class Movie2Tiff:
         self,
         movie_name: str | Path,
         file_stub: str | Path | None = None,
-    ) -> Tuple[List[Path], List[float], List[float]]:
+        *,
+        save_images: bool = True,
+        intensity_max: float | None = None,
+    ) -> Tuple[List[Path], List[float]]:
         """Process **all** frames and return filenames + focus scores.
 
         Parameters
@@ -181,9 +184,10 @@ class Movie2Tiff:
 
         Returns
         -------
-        (list[Path], list[float], list[float])
+        (list[Path], list[float])
             *Absolute* paths of written TIFFs, their corresponding focus
-            scores, and highest pixel values (same order).
+            scores. With save_images=False, paths are planned rather than written.
+            Per-frame raw intensity metrics are exposed through frame_metrics.
         """
         movie_p = Path(movie_name)
         if not movie_p.exists():
@@ -207,17 +211,31 @@ class Movie2Tiff:
         width_pad = len(str(n_frames))
         filenames: List[Path] = []
         scores: List[float] = []
+        self.frame_metrics = []
 
         for idx, (hdr, extra, mv) in enumerate(frames, start=1):
-            arr = self._decode_frame(hdr, mv)
+            raw = self._crop_array(self._decode_frame(hdr, mv, process=False))
+            arr = self._downsample_array(raw, method="averaging") if self.downsample else raw
             score = self._calculate_focus_score(arr)
             scores.append(score)
+            default_max = 4095 if hdr.pixelformat == CAMERA_PIXELFORMAT_MONO_12_PACKED else np.iinfo(raw.dtype).max
+            maximum = float(default_max if intensity_max is None else intensity_max)
+            if not np.isfinite(maximum) or maximum <= 0:
+                raise ValueError("camera_intensity_max must be positive and finite")
+            self.frame_metrics.append({
+                "maximum_intensity": float(np.max(raw)),
+                "intensity_limit": maximum,
+                "percentile_99_9": float(np.percentile(raw, 99.9)),
+                "saturated_fraction": float(np.mean(raw >= maximum)),
+                "focus_score": score,
+            })
 
             # Determine file extension based on output format
             ext = "png" if self.output_format == "png" else "tiff"
             out_name = f"{stub_p.stem}_{idx:0{width_pad}d}.{ext}"
             out_path = out_dir / out_name
-            self._save_image(arr, out_path, hdr, extra, score)
+            if save_images:
+                self._save_image(arr, out_path, hdr, extra, score)
             filenames.append(out_path.resolve())
 
         return filenames, scores
@@ -363,7 +381,7 @@ class Movie2Tiff:
             raise ValueError(f"Unknown 8-bit conversion method: {method}")
 
     # -------------- Frame decoding -------------
-    def _decode_frame(self, hdr: FrameHeader, buf: memoryview) -> np.ndarray:
+    def _decode_frame(self, hdr: FrameHeader, buf: memoryview, process: bool = True) -> np.ndarray:
         h, w = hdr.shape
         stride = hdr.stride
 
@@ -373,7 +391,7 @@ class Movie2Tiff:
                 off = r * stride
                 out[r] = np.frombuffer(buf[off : off + w], dtype=np.uint8, count=w)
             
-            return self._process_decoded_array(out)
+            return self._process_decoded_array(out) if process else out
 
         if hdr.pixelformat == CAMERA_PIXELFORMAT_MONO_16:
             out = np.empty((h, w), dtype=np.uint16)
@@ -394,7 +412,7 @@ class Movie2Tiff:
                     row = row.byteswap()
                 out[r] = row
             
-            return self._process_decoded_array(out)
+            return self._process_decoded_array(out) if process else out
 
         if hdr.pixelformat == CAMERA_PIXELFORMAT_MONO_12_PACKED:
             out = np.empty((h, w), dtype=np.uint16)
@@ -409,7 +427,7 @@ class Movie2Tiff:
                         out[r, c + 1] = (b1 >> 4) | (b2 << 4)
                     j += 3
             
-            return self._process_decoded_array(out)
+            return self._process_decoded_array(out) if process else out
 
         if hdr.pixelformat == CAMERA_PIXELFORMAT_MONO_32:
             out = np.empty((h, w), dtype=np.uint32)
@@ -420,7 +438,7 @@ class Movie2Tiff:
                     row = row.byteswap()
                 out[r] = row
             
-            return self._process_decoded_array(out)
+            return self._process_decoded_array(out) if process else out
 
         raise NotImplementedError(f"Unsupported pixel format 0x{hdr.pixelformat:08X}")
 
