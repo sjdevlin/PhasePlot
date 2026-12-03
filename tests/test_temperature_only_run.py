@@ -38,3 +38,16 @@ class TemperatureOnlyRunTests(unittest.TestCase):
         operator._capture_sample.assert_not_called()
         db.get_image_set_by_id.assert_not_called()
         db.update_result_run.assert_called_once_with(operator.result_run)
+
+
+    def test_shared_soak_reports_out_of_band_well_instead_of_first_sample(self):
+        operator = object.__new__(ResultRunOperator)
+        operator.run_samples = [
+            SimpleNamespace(id=1, well_row="A", well_column=1),
+            SimpleNamespace(id=2, well_row="A", well_column=2),
+        ]
+        states = [(1, -1, 16, 16.001, 10), (2, -1, 16, 16.251, 10)]
+        message = operator._describe_shared_soak(states, 600, .2)
+        self.assertIn("shared soak 0/600s", message)
+        self.assertIn("well A2 (sample 2)", message)
+        self.assertIn("+0.251 C", message)

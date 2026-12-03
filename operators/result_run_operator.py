@@ -517,29 +517,43 @@ class ResultRunOperator:
                     f"({current_time_at_temp}s/{soak_target_seconds:.0f}s)."
                 )
 
-            non_soak_elapsed = max(0.0, elapsed - float(min_time_at_temp))
-            if non_soak_elapsed >= wait_timeout:
-                slowest_sample = min(sample_states, key=lambda state: state[1])
-                sample_id, current_time_at_temp, target_temp, actual_temp, _ = slowest_sample
-                raise RuntimeError(
-                    f"Soak wait timed out before all wells were ready: "
-                    f"slowest sample {sample_id} at {current_time_at_temp}s/{soak_target_seconds:.0f}s, "
-                    f"target {target_temp:.2f} C, actual {actual_temp:.2f} C, "
-                    f"elapsed {elapsed:.0f}s, non-soak elapsed {non_soak_elapsed:.0f}s."
-                )
-
-            if elapsed >= next_progress_log:
-                slowest_sample = min(sample_states, key=lambda state: state[1])
-                sample_id, current_time_at_temp, target_temp, actual_temp, _ = slowest_sample
-                self.logger.info(
-                    f"Waiting for all wells to soak: slowest sample {sample_id} "
-                    f"{current_time_at_temp}/{soak_target_seconds:.0f}s, "
-                    f"elapsed {elapsed:.0f}s, non-soak elapsed {non_soak_elapsed:.0f}s, "
-                    f"target {target_temp:.2f} C, actual {actual_temp:.2f} C."
-                )
+            non_soak_elapsed = max(0.0, elapsed - max(0, min_time_at_temp))
+            if non_soak_elapsed >= wait_timeout or elapsed >= next_progress_log:
+                if self.plate_ready is not None:
+                    description = self._describe_shared_soak(sample_states, soak_target_seconds, tolerance)
+                else:
+                    sample_id, seconds, target, actual, _ = min(sample_states, key=lambda state: state[1])
+                    description = (
+                        f"slowest sample {sample_id} at {max(0, seconds)}/{soak_target_seconds:.0f}s, "
+                        f"target {target:.2f} C, actual {actual:.2f} C"
+                    )
+                timing = f"elapsed {elapsed:.0f}s, non-soak elapsed {non_soak_elapsed:.0f}s"
+                if non_soak_elapsed >= wait_timeout:
+                    raise RuntimeError(f"Soak wait timed out: {description}; {timing}.")
+                self.logger.info(f"Waiting for all wells to soak: {description}; {timing}.")
                 next_progress_log += self.soak_wait_log_interval
 
             sleep(1)
+
+    def _describe_shared_soak(self, states, duration, tolerance):
+        seconds = min(state[1] for state in states)
+        if seconds >= 0:
+            return f"shared soak {seconds}/{duration:.0f}s"
+
+        positions = {sample.id: f"{sample.well_row}{sample.well_column}" for sample in self.run_samples}
+        if any(updated is None for _, _, _, _, updated in states):
+            return f"shared soak 0/{duration:.0f}s, awaiting temperature readings"
+
+        outside = [state for state in states if abs(state[3] - state[2]) > tolerance]
+        if not outside:
+            return f"shared soak 0/{duration:.0f}s, awaiting an in-tolerance temperature sweep"
+
+        sample_id, _, target, actual, _ = max(outside, key=lambda state: abs(state[3] - state[2]))
+        return (
+            f"shared soak 0/{duration:.0f}s, {len(outside)} well(s) outside ±{tolerance:g} C; "
+            f"well {positions[sample_id]} (sample {sample_id}) has the largest deviation: "
+            f"{actual:.3f} C at target {target:.3f} C ({actual - target:+.3f} C)"
+        )
 
     def _current_target_temperature(self):
         if not self.run_samples:
