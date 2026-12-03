@@ -18,6 +18,7 @@ class PeltierController:
             raise ValueError("Peltier_Max_Duty_Cycle must be between 0 and 1")
 
         self.comms = TemikaComms()
+        self.name = app_config.get("temika_name")
 
     def set_status(self, status: str) -> None:
         """Enable or disable Peltier temperature feedback."""
@@ -26,18 +27,19 @@ class PeltierController:
             raise ValueError("Peltier status must be 'active' or 'inactive'")
 
         enable = "ON" if normalized_status == "active" else "OFF"
-        command = (
-            '<pwr number="0">'
-            "<feedback>"
-            f"<enable>{enable}</enable>"
-            "<type>PELTIER</type>"
-            "<sensor>RTD</sensor>"
-            f"<max_duty_cycle>{self.max_duty_cycle:g}</max_duty_cycle>"
-            f"<kp>{self.kp:g}</kp>"
-            f"<ki>{self.ki:g}</ki>"
-            "</feedback>"
-            "</pwr>"
-        )
+
+        command = f"<{self.name}>"
+        command += "<pwr number=\"0\">"
+        command += "<feedback>"
+        command += f"<enable>{enable}</enable>"
+        command += "<type>PELTIER</type>"
+        command += "<sensor>RTD</sensor>"
+        command += f"<max_duty_cycle>{self.max_duty_cycle:g}</max_duty_cycle>"
+        command += f"<kp>{self.kp:g}</kp>"
+        command += f"<ki>{self.ki:g}</ki>"
+        command += "</feedback>"
+        command += "</pwr>"
+        command += f"</{self.name}>"
         self.comms.send_command(command)
 
     def set_temperature(self, temperature: float) -> None:
@@ -46,11 +48,12 @@ class PeltierController:
         if not math.isfinite(temperature):
             raise ValueError("Peltier temperature must be finite")
 
-        command = (
-            '<pwr number="0">'
-            "<feedback>"
-            f"<set>{temperature:g}</set>"
-            "</feedback>"
-            "</pwr>"
-        )
+        command = f"<{self.name}>"
+        command += "<pwr number=\"0\">"
+        command += "<feedback>"
+        command += f"<set>{temperature:g}</set>"
+        command += "</feedback>"
+        command += "</pwr>"
+        command += f"</{self.name}>"
+
         self.comms.send_command(command)
