@@ -1,7 +1,7 @@
-from tokenize import String
 from serial import Serial
 from serial.serialutil import SerialException
-from time import sleep
+from time import sleep, monotonic
+from threading import RLock
 from services import Logger, AppConfig
 
 class AnnealerController():
@@ -12,6 +12,8 @@ class AnnealerController():
         #it just queries the one picked up on the port specified by the config file
         #and then loads addresses and calibration based on the annealer's serial no.
 
+        self._serial_lock = RLock()
+        self._needs_resync = False
         self.logger = Logger() # Singleton instance
         my_app_config = AppConfig()  # Singleton instance - may be opened multiple times from different classes
 
@@ -58,158 +60,114 @@ class AnnealerController():
         self.ser.write((command + '\n').encode())
 
     def _read_response(self):
-        if not getattr(self, "ser", None):
+        """Accept only complete lines; a timeout may also return a partial line."""
+        raw = self.ser.readline()
+        if not raw or not raw.endswith(b'\n'):
             return None
+        return raw.decode(errors="replace").strip() or None
+
+    def _resynchronise(self):
+        """Drain late replies until quiet for one read timeout, with a bounded wait.
+
+        This protocol has no request IDs. Silence reduces the chance of consuming
+        an earlier reply, but cannot identify arbitrarily delayed responses.
+        """
+        original_timeout = self.ser.timeout
+        quiet_period = max(float(self.annealer_timeout), float(self.annealer_serial_delay), 0.01)
+        deadline = monotonic() + 3 * quiet_period
         try:
-            return self.ser.readline().decode(errors="replace").strip()
-        except SerialException as e:
-            self.logger.error(f"Serial read error: {e}")
+            self.ser.reset_input_buffer()
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise SerialException("Annealer did not become quiet during recovery")
+                self.ser.timeout = min(quiet_period, remaining)
+                discarded = self.ser.read(max(1, self.ser.in_waiting))
+                if not discarded and remaining >= quiet_period:
+                    self.ser.reset_input_buffer()
+                    self._needs_resync = False
+                    return
+        finally:
+            self.ser.timeout = original_timeout
+
+    def _exchange(self, command, parse):
+        """Serialise complete transactions and recover before retrying failures."""
+        with self._serial_lock:
+            for attempt in range(self.annealer_retries):
+                try:
+                    if not getattr(self, "ser", None) or not self.ser.is_open:
+                        raise SerialException("Serial connection not initialized")
+                    if self._needs_resync:
+                        self._resynchronise()
+                    # Discard any unsolicited data left between transactions.
+                    self.ser.reset_input_buffer()
+                    self._needs_resync = True
+                    self._send_command(command)
+                    sleep(self.annealer_serial_delay)
+                    response = self._read_response()
+                    if response is None:
+                        raise ValueError("Timeout or incomplete response")
+                    result = parse(response)
+                    self.ser.reset_input_buffer()
+                    self._needs_resync = False
+                    return result
+                except (SerialException, ValueError) as exc:
+                    self._needs_resync = True
+                    self.logger.warning(
+                        f"Annealer command {command!r}, attempt {attempt + 1}: {exc}"
+                    )
+            # Keep the dirty flag even on exhaustion: the next command must
+            # recover before writing, including when it is a different command.
+            self.logger.error(f"Annealer command {command!r} failed after {self.annealer_retries} attempts")
             return None
+
+    def _expect_echo(self, command, expected=None):
+        def parse(response):
+            if response != (command if expected is None else expected):
+                raise ValueError(f"Unexpected response: {response!r}")
+            return True
+        return self._exchange(command, parse)
 
     def get_serial_number(self):
-        retries = self.annealer_retries
-        while retries > 0:
-            self._send_command(self.annealer_get_serial_number)
-            sleep(self.annealer_serial_delay)
-            response = self._read_response()
-            if not response:
-                retries -= 1
-                self.logger.error("No response when requesting serial number")
-                continue
-            try:
-                response_int = int(response)  # Try converting to an integer
-                self.logger.info(f"Serial number returned: {response}")
-                self.ser.reset_input_buffer() # Clear input buffer
-                return response_int
-            except ValueError:
-                retries -= 1
-                self.ser.reset_input_buffer() # Clear input buffer
-                self.logger.error(f"Invalid response to request for serial number: {response}")
-        else:
-            self.logger.error(f"No response from plate from serial number request.")
-            return None
+        result = self._exchange(self.annealer_get_serial_number, int)
+        if result is not None:
+            self.logger.info(f"Serial number returned: {result}")
+        return result
 
     def set_serial_number(self, serial_number):
-        retries = self.annealer_retries
         command = f"{self.annealer_set_serial_number} {serial_number}"
-        while retries > 0:
-            self._send_command(command)
-            sleep(self.annealer_serial_delay)
-            response = self._read_response()
-            if response is None:
-                retries -= 1
-                self.logger.error("No response from Plate to request to set Serial Number")
-                continue
-            if response == str(serial_number):
-                self.logger.info(f"Serial number {response} saved to Plate")
-                return True
-            retries -= 1
-            self.logger.error(f"Invalid response from Plate to request to set Serial Number: {response}")
-        else:
-            self.logger.error(f"No response from plate trying to set serial number {self.well_index}.")
-            return None
-
+        result = self._expect_echo(command, str(serial_number))
+        if result:
+            self.logger.info(f"Serial number {serial_number} saved to Plate")
+        return result
 
     def get_sensors(self, num_wells):
-        retries = self.annealer_retries
         addresses = []
-        while retries > 0:
-            self._send_command(self.annealer_get_address)
-            sleep(self.annealer_serial_delay)
-            response = self._read_response()
-            if not response:
-                retries -= 1
-                self.logger.warning("No response when requesting sensor addresses; retrying")
-                continue
-            addresses = response.split('*')
-            addresses = [addr.strip() for addr in addresses if addr.strip()]
-            if len(addresses) == num_wells:
-                self.addresses = addresses
-                self.logger.info(f"Addresses found for all wells")
-                break
-            retries -= 1
-        else:
-            self.logger.info(f"Failed to get all addresses.  Found {len(addresses)} out of {num_wells}.")
-            self.logger.error(f"Failed to get all addresses.  Found {len(addresses)} out of {num_wells}.")
-        return addresses
+
+        def parse(response):
+            nonlocal addresses
+            addresses = [addr.strip() for addr in response.split('*') if addr.strip()]
+            if len(addresses) != num_wells:
+                raise ValueError(f"Found {len(addresses)} sensor addresses, expected {num_wells}")
+            return addresses
+
+        result = self._exchange(self.annealer_get_address, parse)
+        if result is not None:
+            self.addresses = result
+            self.logger.info("Addresses found for all wells")
+        # Preserve the existing return of the last partial list on failure.
+        return addresses if result is None else result
 
     def get_temperature_celsius(self, sensor_address=None, calibration_factor=1.0):
-
-        try:
-            retries = self.annealer_retries
-
-            while retries > 0:
-                self._send_command(f"{self.annealer_get_temp} {sensor_address}")
-                sleep(self.annealer_serial_delay)
-                response = self._read_response()
-
-                if response is None:  # If read_response() times out or returns nothing
-                    self.logger.warning(f"Timeout from sensor {sensor_address}, retrying...")
-                    retries -= 1
-                    continue  # Retry
-
-                try:
-                    response_int = int(response)  # Try converting to an integer
-                    float_temperature = (float(response_int) + calibration_factor) * self.celsius_multiplier 
-    #                self.logger.info(f"Sensor {address} returned temperature: {float_temperture}")
-                    self.ser.reset_output_buffer() # Clear output buffer
-                    self.ser.reset_input_buffer() # Clear input buffer
-                    return float_temperature
-                except ValueError:
-                    retries -= 1
-                    self.ser.reset_input_buffer() # Clear input buffer
-                    self.ser.reset_output_buffer() # Clear output buffer
-                    self.logger.warning(f"Temperature Sensor Error from Plate: {response}")
-
-
-            else:
-                self.logger.error(f"Too many errors from sensor {sensor_address}.")
-                return None
-        except Exception as e:
-             self.logger.error(f"Error reading temperature: {e}")
-             return None
-        
+        def parse(response):
+            return (float(int(response)) + calibration_factor) * self.celsius_multiplier
+        return self._exchange(f"{self.annealer_get_temp} {sensor_address}", parse)
 
     def apply_heat(self, index=None, intensity=0):
-        try:
-            command = self.annealer_heat + " " + str(index) + " " + str(intensity)
-            retries = self.annealer_retries
-            while retries > 0:
-                self._send_command(command)
-                sleep(self.annealer_serial_delay)
-                response = self._read_response()
-                if response == command:
-                    #self.logger.info(f"Applied {intensity} heat to well with index {index}")
-                    self.ser.reset_input_buffer() # Clear input buffer
-                    self.ser.reset_output_buffer() # Clear output buffer
-                    return True
-                self.ser.reset_input_buffer() # Clear input buffer
-                self.ser.reset_output_buffer() # Clear output buffer
-                retries -= 1
-                self.logger.warning(f"Invalid Response from Annealer: {response}")
-            else:
-                self.logger.error(f"No response to heat command from well {index}.")
-                return None
-        except Exception as e:
-            self.logger.error(f"Exception calling apply heat: {e}")
-            return None
-
+        return self._expect_echo(f"{self.annealer_heat} {index} {intensity}")
 
     def zero_all_wells(self):
-        command = self.annealer_zero_all_wells
-        retries = self.annealer_retries
-        while retries > 0:
-            self._send_command(command)
-            sleep(self.annealer_serial_delay)
-            response = self._read_response()
-            if response == command:
-                self.logger.info(f"Switched off all wells")
-                self.ser.reset_input_buffer() # Clear input buffer
-                self.ser.reset_output_buffer() # Clear output buffer
-                return True
-            retries -= 1
-            self.logger.warning(f"Invalid Response from Annealer: {response}")
-        else:
-            self.logger.error(f"No response to zero command.")
-            return None
-
+        result = self._expect_echo(self.annealer_zero_all_wells)
+        if result:
+            self.logger.info("Switched off all wells")
+        return result
